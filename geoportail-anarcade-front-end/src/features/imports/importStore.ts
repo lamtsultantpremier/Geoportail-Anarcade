@@ -26,7 +26,8 @@ export interface ImportedFile {
   color: string
   addedAt: string
   publishedAt: string | null
-  doublons: number
+  doublons: number,
+  cree:string | null
 }
 
 export interface ServerMessage { niveau: 'erreur' | 'avertissement'; texte: string }
@@ -42,6 +43,7 @@ interface ServerFeature {
 }
 
 interface ImportState {
+  parcellCount:number | null
   importOpen: boolean
   loading: boolean
   error: string | null
@@ -60,7 +62,7 @@ interface ImportState {
 
 export const useImports = create<ImportState>((set, get) => {
   const act = async (lotId: number, run: () => Promise<unknown>) => {
-    set({ busyLot: lotId, error: null })
+    set({ busyLot: lotId, error: null})
     try {
       await run()
       await get().refresh()
@@ -72,7 +74,7 @@ export const useImports = create<ImportState>((set, get) => {
   }
 
   return {
-    importOpen: false, loading: false, error: null, busyLot: null,
+    importOpen: false, loading: false, error: null, busyLot: null,parcellCount:null,
     files: [], features: [], selectedUid: null,
     openImport: () => set({ importOpen: true }),
     closeImport: () => set({ importOpen: false }),
@@ -84,10 +86,12 @@ export const useImports = create<ImportState>((set, get) => {
         const lots = await apiGet<LotSummary[]>('/imports/')
         const files: ImportedFile[] = lots.map((l) => ({
           id: String(l.id), lotId: l.id, name: l.fichier, format: l.format, statut: l.statut,
-          total: l.total, valides: l.valides, avertissements: l.avertissements, erreurs: l.erreurs,
+          total: l.total, valides: l.valides, avertissements: l.avertissements, erreurs: l.erreurs,cree:l.cree_le,
           color: PALETTE[l.id % PALETTE.length], addedAt: l.cree_le, publishedAt: l.publie_le,doublons: l.doublons ?? 0,
+        
         }))
 
+        const totalParcelles = await apiGet<{total:number}>('/parcelles/count')
         const features: PolyFeature[] = []
         const collections = await Promise.all(
           files.filter((f) => f.statut !== 'annule').map(async (f) => ({
@@ -115,7 +119,7 @@ export const useImports = create<ImportState>((set, get) => {
         }
 
         const stillThere = features.some((x) => x.properties._uid === get().selectedUid)
-        set({ files, features, loading: false, selectedUid: stillThere ? get().selectedUid : null })
+        set({ files, features,parcellCount:totalParcelles.total, loading: false, selectedUid: stillThere ? get().selectedUid : null })
       } catch (e) {
         set({ loading: false, error: e instanceof Error ? e.message : 'Chargement impossible.' })
       }

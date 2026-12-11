@@ -6,6 +6,7 @@ import {
 import clsx from 'clsx'
 import { useAdminDashboard } from './useAdmin'
 import { useAuth, useCan } from '../admin/auth'
+import ThemeToggle from '../../components/ThemeToggle'
 
 const nf = new Intl.NumberFormat('fr-FR')
 
@@ -124,6 +125,7 @@ export default function AdminLayout() {
             <Bell size={17} />
             {!!data?.compteurs.anomalies && <span className="absolute right-2 top-2 size-2 rounded-full bg-red-600" />}
           </button>
+          <ThemeToggle/>
           {canUsers && (
                 <Link to="/administration/utilisateurs?nouveau=1"
                     className="flex items-center gap-2 rounded-xl bg-red-600 px-4 py-2.5 text-sm font-semibold text-white shadow hover:bg-red-700">

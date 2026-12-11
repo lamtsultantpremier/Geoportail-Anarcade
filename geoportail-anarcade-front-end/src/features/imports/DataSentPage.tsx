@@ -1,6 +1,6 @@
 import { useEffect } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, CheckCircle2, FileText, Loader2, Trash2, Undo2, Upload } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, FileText, Loader2, Trash2, Undo2, Upload,Image,FileSpreadsheet,Map } from 'lucide-react'
 import { useImports, type ImportedFile } from './importStore'
 import { useState } from 'react'
 import ImportedDetail from './ImportedDetail'
@@ -19,6 +19,17 @@ import PublishConfirmDialog from './sync/PublishConfirmDialog'
 import PublishProgressModal from './sync/PublishProgressModal'
 import PublishResultModal from './sync/PublishResultModal'
 
+import PhotoImportModal from './photos/PhotoImportModal'
+import PhotoPreviewModal from './photos/PhotoPreviewModal'
+import PhotoResultModal from './photos/PhotoResultModal'
+import type { PhotoAnalyseResult } from '../../lib/types'
+
+
+import PieceImportModal from './pieces/PieceImportModal'
+import PiecePreviewModal from './pieces/PiecePreviewModal'
+import PieceResultModal from './pieces/PieceResultModal'
+import type { PieceAnalyseResult } from './pieces/types'
+
 import { type MatchRow } from './sync/SyncResultModal'
 
 import ReplaceDialog from './ReplaceDialog'
@@ -28,6 +39,14 @@ import { useAuth,} from '../admin/auth'
 import { apiSend } from '../../lib/api'
 const nf = new Intl.NumberFormat('fr-FR')
 
+const df = new Intl.DateTimeFormat('fr-FR', {
+  day: '2-digit',
+  month: '2-digit',
+  year: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit'
+})
+
 const BADGE: Record<ImportedFile['statut'], { label: string; cls: string }> = {
   brouillon: { label: 'Brouillon', cls: 'bg-amber-100 text-amber-800' },
   synchronise: { label: 'Synchronisé', cls: 'bg-blue-100 text-blue-800' },
@@ -35,10 +54,39 @@ const BADGE: Record<ImportedFile['statut'], { label: string; cls: string }> = {
   annule: { label: 'Annulé', cls: 'bg-line text-muted' },
 }
 
-export default function DataSentPage() {
+export type BilanSimple = {
+  crees?: number
+  mis_a_jour?: number
+  ignores?: number
+  sans_quartier?: number
+  sans_menage?: number
+  sans_exploitant?: number
+  erreurs_geometrie?: number
+  total_uniques?: number
+  
+}
 
-  
-  
+export default function DataSentPage() {
+ const [pieceImportOpen, setPieceImportOpen] = useState(false)
+ const [pieceAnalyse, setPieceAnalyse] = useState<PieceAnalyseResult | null>(null)
+ const [pieceResult, setPieceResult] = useState<{
+  success: boolean
+  message: string
+  enregistres?: number
+  ignores?: number
+  erreurs?: number
+} | null>(null)
+
+  const [photoImportOpen, setPhotoImportOpen] = useState(false)
+  const [photoAnalyse, setPhotoAnalyse] = useState<PhotoAnalyseResult | null>(null)
+  const [photoResult, setPhotoResult] = useState<{
+      success: boolean
+      message: string
+      enregistres?: number
+      ignores?: number
+      erreurs?: number
+    } | null>(null)
+
   const [selectedExcelLot, setSelectedExcelLot] = useState<ExcelLot | null>(null)
   const [pending, setPending] = useState<{ file: ImportedFile; preview: Preview } | null>(null)
   const qc = useQueryClient()
@@ -121,18 +169,28 @@ const [isPublishing, setIsPublishing] = useState(false)
 const [publishProgress, setPublishProgress] = useState(0)
 const [publishEtape, setPublishEtape] = useState('')
 
+
+
 const [publishResult, setPublishResult] = useState<{
   success: boolean
   message: string
   detail?: string
   bilans?: {
-    menages?: { crees?: number; mis_a_jour?: number }
-    denombrements:{ crees?: number; mis_a_jour?: number }
-    pieces_justificatifs:{ crees?: number; mis_a_jour?: number }
-    exploitants?: { crees?: number; mis_a_jour?: number }
-    parcelles?: { crees?: number; mis_a_jour?: number }
-    parcelles_info: { crees?: number; mis_a_jour?: number }
-    enquetes:{ crees?: number; mis_a_jour?: number }
+    referentiels?: {
+      zones_denombrement?: BilanSimple
+      localites?: BilanSimple
+      niveaux_instruction?: BilanSimple
+      modes_faire_valoir?: BilanSimple
+      quartiers?: BilanSimple
+    },
+    menages?: BilanSimple
+    denombrements:BilanSimple
+    pieces_justificatifs:BilanSimple
+    exploitants?: BilanSimple
+    parcelles?: BilanSimple,
+    georeferencements?:BilanSimple|undefined,
+    parcelles_info?: BilanSimple
+    enquetes?:BilanSimple
   }
 } | null>(null)
 
@@ -260,16 +318,24 @@ const launchPublication = async () => {
   setPublishProgress(0)
   setPublishEtape('Préparation…')
 
+const bilan = publishResult?.bilans
 const steps = [
-  { p: 12, label: 'Ménages…' },
-  { p: 24, label: 'Dénombrements…' },
-  { p: 40, label: 'Exploitants…' },
-  { p: 52, label: 'Pièces justificatives…' },
-  { p: 70, label: 'Parcelles…' },
-  { p: 82, label: 'Infos parcelles…' },
-  { p: 92, label: 'Enquêtes…' },
-  { p: 100, label: 'Terminé' },
-]
+  {p: 0 , label : 'Debut' , show : true},
+  { p: 7, label: 'Zone de denombrements…' ,show: !!bilan?.referentiels?.zones_denombrement},
+  { p: 14, label: 'localites…' , show:!! bilan?.referentiels?.localites },
+  { p: 21, label: 'Niveaux d\'instruction…', show: !! bilan?.referentiels?.niveaux_instruction },
+  { p: 28, label: 'Modes faire valoir…' , show: !! bilan?.referentiels?.modes_faire_valoir},
+  { p: 35, label: 'quartiers…' , show: !! bilan?.referentiels?.quartiers},
+  { p: 42, label: 'Ménages…' , show: !! bilan?.menages},
+  { p: 49, label: 'Dénombrements…' , show : !! bilan?.denombrements},
+  { p: 56, label: 'Exploitants…' , show : !! bilan?.exploitants},
+  { p: 63, label: 'Pièces justificatives…' , show : !! bilan?.pieces_justificatifs},
+  { p: 70, label: 'Georeferencements…' , show : !! bilan?.georeferencements},
+  { p: 77, label: 'Parcelles…' , show : bilan?.parcelles},
+  { p: 84, label: 'Infos parcelles…' , show : !! bilan?.parcelles_info},
+  { p: 91, label: 'Enquêtes…' , show : !! bilan?.enquetes},
+  { p: 100, label: 'Terminé' , show : true},
+].filter(step => step.show)
 
   try {
     let stepIndex = 0
@@ -279,18 +345,29 @@ const steps = [
         setPublishEtape(steps[stepIndex].label)
         stepIndex++
       }
+      else{
+        clearInterval(timer)
+      }
     }, 500)
 
     const data = await apiSend<{
       ok: boolean
       message: string
-      menages: { crees?: number; mis_a_jour?: number }
-      denombrements:{ crees?: number; mis_a_jour?: number }
-      pieces_justificatifs:{ crees?: number; mis_a_jour?: number }
-      exploitants: { crees?: number; mis_a_jour?: number }
-      parcelles: { crees?: number; mis_a_jour?: number }
-      parcelles_info: { crees?: number; mis_a_jour?: number }
-      enquetes:{ crees?: number; mis_a_jour?: number }
+      referentiels?: {
+      zones_denombrement?: BilanSimple
+      localites?: BilanSimple
+      niveaux_instruction?: BilanSimple
+      modes_faire_valoir?: BilanSimple
+      quartiers?: BilanSimple
+    },
+      menages: BilanSimple
+      denombrements:BilanSimple
+      pieces_justificatifs:BilanSimple
+      exploitants: BilanSimple
+      georeferencements?: BilanSimple
+      parcelles: BilanSimple
+      parcelles_info: BilanSimple
+      enquetes:BilanSimple
       detail?: string
       erreur?: string
     }>('POST', '/synchroniser/publier/', {
@@ -304,11 +381,13 @@ const steps = [
 
     setPublishResult({
       success: true,
-      message: 'Insertion réussie',
+      message: data.message || 'Insertion réussie',
       bilans: {
+        referentiels:data.referentiels,
         menages: data.menages,
         exploitants: data.exploitants,
         parcelles: data.parcelles,
+        georeferencements:data.georeferencements,
         denombrements:data.denombrements,
         pieces_justificatifs:data.pieces_justificatifs,
         parcelles_info:data.parcelles_info,
@@ -370,12 +449,26 @@ const openMatchDetail = async () => {
                   />
 
               <div className="flex items-center gap-3">
+                  <button
+                    onClick={() => setPieceImportOpen(true)}
+                    className="flex items-center gap-2 rounded-lg bg-orange-500 px-4 py-2.5 text-sm font-medium text-white hover:bg-orange-700"
+>
+                    <FileText size={16} />
+                    Importer pièces
+                </button>
+                <button
+                onClick={() => setPhotoImportOpen(true)}
+                className="flex items-center gap-2 rounded-lg bg-gray-500 px-4 py-2.5 text-sm font-medium text-white hover:bg-gray-600"
+            >
+            <Image size={16} />
+                Importer photos
+          </button>
                 {/* Bouton Excel - Bleu */}
               <button
               onClick={openExcelImport}
               className="flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-700"
               >
-              <Upload size={16} />
+              <FileSpreadsheet size={16} />
                 Importer Excel
             </button>
 
@@ -384,9 +477,10 @@ const openMatchDetail = async () => {
               onClick={openImport}
               className="flex items-center gap-2 rounded-lg bg-brand-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-brand-700"
             >
-              <Upload size={16} />
-              Importer des fichiers
+              <Map size={16} />
+              Importer Parcelles
             </button>
+            
              </div>
           </div>
           
@@ -430,7 +524,9 @@ const openMatchDetail = async () => {
   <ul className="space-y-3">
     {/* ---------- LOT SIG ---------- */}
     {lastSigLot && (
+      
       <li className="rounded-xl border border-line p-3">
+        
         <div className="flex items-start gap-2">
           <span
             className="mt-1 size-3 shrink-0 rounded-sm"
@@ -457,6 +553,13 @@ const openMatchDetail = async () => {
             </div>
 
             <div className="mt-2 space-y-0.5 text-[12px]">
+              {
+                lastSigLot.cree &&(
+                   <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                  {df.format(new Date(lastSigLot.cree))}
+              </span>
+                )
+              }
               <div className="flex items-center gap-1.5 text-brand-700">
                 <CheckCircle2 size={12} />
                 {nf.format(lastSigLot.valides)} valide{lastSigLot.valides > 1 ? 's' : ''}
@@ -479,6 +582,7 @@ const openMatchDetail = async () => {
                   {nf.format(lastSigLot.doublons)} déjà existant{lastSigLot.doublons > 1 ? 's' : ''}
                 </div>
               )}
+              
             </div>
           </div>
         </div>
@@ -687,6 +791,58 @@ const openMatchDetail = async () => {
         bilans={publishResult?.bilans}
         onClose={() => setPublishResult(null)}
   />
+  <PhotoImportModal
+      open={photoImportOpen}
+      onClose={() => setPhotoImportOpen(false)}
+      onAnalysed={(data) => setPhotoAnalyse(data)}
+  />
+
+  {photoAnalyse && (
+    <PhotoPreviewModal
+      open={Boolean(photoAnalyse)}
+      data={photoAnalyse}
+      onClose={() => setPhotoAnalyse(null)}
+      onSaved={(r) => {
+        setPhotoAnalyse(null)
+        setPhotoResult({ success: true, ...r })
+      }}
+  />
+)}
+<PhotoResultModal
+  open={Boolean(photoResult)}
+  success={photoResult?.success ?? false}
+  message={photoResult?.message ?? ''}
+  enregistres={photoResult?.enregistres}
+  ignores={photoResult?.ignores}
+  erreurs={photoResult?.erreurs}
+  onClose={() => setPhotoResult(null)}
+/>
+<PieceImportModal
+  open={pieceImportOpen}
+  onClose={() => setPieceImportOpen(false)}
+  onAnalysed={(data) => setPieceAnalyse(data)}
+/>
+{pieceAnalyse && (
+  <PiecePreviewModal
+    open={Boolean(pieceAnalyse)}
+    data={pieceAnalyse}
+    onClose={() => setPieceAnalyse(null)}
+    onSaved={(r) => {
+      setPieceAnalyse(null)
+      setPieceResult({ success: true, ...r })
+    }}
+  />
+)}
+
+<PieceResultModal
+  open={Boolean(pieceResult)}
+  success={pieceResult?.success ?? false}
+  message={pieceResult?.message ?? ''}
+  enregistres={pieceResult?.enregistres}
+  ignores={pieceResult?.ignores}
+  erreurs={pieceResult?.erreurs}
+  onClose={() => setPieceResult(null)}
+/>
 
 </div>
 

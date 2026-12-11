@@ -26,3 +26,43 @@ body { @apply bg-canvas font-sans text-ink; }
 }
 
 .parcel-popup { pointer-events: none; }
+
+/* Thème sombre : on redéfinit les jetons de couleur */
+html.dark {
+  color-scheme: dark;
+  --color-canvas: #0b0f19;
+  --color-ink: #e5e7eb;
+  --color-muted: #94a3b8;
+  --color-line: #263044;
+  --color-brand-50: #12301f;
+  --color-brand-100: #17402a;
+  --color-banner: #2a2113;
+  --color-banner-ink: #e9c98a;
+}
+
+/* Couleurs fixes de Tailwind réutilisées partout dans l'application */
+html.dark .bg-white { background-color: #111827; }
+html.dark .bg-slate-50, html.dark .bg-slate-100 { background-color: #151c2c; }
+html.dark .hover\:bg-slate-50:hover, html.dark .hover\:bg-canvas:hover { background-color: #1a2336; }
+html.dark .text-slate-600 { color: #cbd5e1; }
+html.dark .border-slate-200 { border-color: #263044; }
+html.dark input, html.dark select, html.dark textarea { color: #e5e7eb; }
+html.dark input::placeholder, html.dark textarea::placeholder { color: #64748b; }
+html.dark .shadow, html.dark .shadow-sm, html.dark .shadow-lg { --tw-shadow-color: rgb(0 0 0 / .5); }
+
+/* Pastilles colorées : fonds clairs adoucis */
+html.dark .bg-red-50 { background-color: #3a1618; }
+html.dark .bg-orange-50 { background-color: #3a2410; }
+html.dark .bg-emerald-50, html.dark .bg-emerald-100 { background-color: #10301f; }
+html.dark .bg-blue-50, html.dark .bg-blue-100 { background-color: #112444; }
+html.dark .bg-violet-50 { background-color: #231a3d; }
+html.dark .bg-amber-50 { background-color: #3a2c10; }
+html.dark .text-red-700, html.dark .text-red-800 { color: #fca5a5; }
+html.dark .text-orange-700, html.dark .text-orange-800 { color: #fdba74; }
+html.dark .text-emerald-700, html.dark .text-emerald-800 { color: #6ee7b7; }
+html.dark .text-blue-700, html.dark .text-blue-800 { color: #93c5fd; }
+
+/* Cartes MapLibre */
+html.dark .maplibregl-ctrl-group { background: #111827; }
+html.dark .maplibregl-ctrl-group button .maplibregl-ctrl-icon { filter: invert(1); }
+html.dark .parcel-popup .maplibregl-popup-content { background: #111827; color: #e5e7eb; }

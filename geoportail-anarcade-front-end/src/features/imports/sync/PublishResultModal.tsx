@@ -1,8 +1,10 @@
 import { CheckCircle2, XCircle } from 'lucide-react'
+// import { type BilanSimple } from '../DataSentPage'
 
-interface Bilan {
+interface BilanSimple {
   crees?: number
   mis_a_jour?: number
+  ignores?: number
   [key: string]: unknown
 }
 
@@ -12,15 +14,38 @@ interface Props {
   message: string
   detail?: string
   bilans?: {
-    menages?: Bilan
-    exploitants?: Bilan
-    parcelles?: Bilan
-    parcelles_info:Bilan
-    denombrements:Bilan
-    pieces_justificatifs:Bilan
-    enquetes:Bilan
+    referentiels?: {
+      zones_denombrement?: BilanSimple
+      localites?: BilanSimple
+      niveaux_instruction?: BilanSimple
+      modes_faire_valoir?: BilanSimple
+      quartiers?: BilanSimple
+    },
+    menages?: BilanSimple
+    exploitants?: BilanSimple
+    parcelles?: BilanSimple
+    parcelles_info?:BilanSimple
+    denombrements?:BilanSimple
+    pieces_justificatifs?:BilanSimple
+    enquetes?:BilanSimple
+    georeferencements?:BilanSimple
   }
   onClose: () => void
+}
+
+function ligne(label: string, b?: BilanSimple) {
+  if (!b) return null
+  const crees = b.crees ?? 0
+  const maj = b.mis_a_jour ?? 0
+  return (
+    <div className="flex justify-between gap-4 text-[13px]">
+      <span className="text-muted">{label}</span>
+      <span className="font-medium">
+        {crees} créé{crees > 1 ? 's' : ''}
+        {maj > 0 ? ` · ${maj} maj` : ''}
+      </span>
+    </div>
+  )
 }
 
 export default function PublishResultModal({
@@ -32,7 +57,7 @@ export default function PublishResultModal({
   onClose,
 }: Props) {
   if (!open) return null
-
+  const ref = bilans?.referentiels
   return (
     <div className="fixed inset-0 z-50 grid place-items-center bg-black/40 p-4">
       <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
@@ -51,50 +76,33 @@ export default function PublishResultModal({
         </div>
 
         {success && bilans && (
-          <div className="mt-4 space-y-2 rounded-xl border border-line bg-canvas/50 p-3 text-[13px]">
-            {bilans.enquetes && (
-              <div>
-                Enquêtes : {bilans.enquetes.crees ?? 0} créés,{' '}
-                {bilans.enquetes.mis_a_jour ?? 0} mis à jour
+          <div className="mt-4 max-h-[50vh] space-y-3 overflow-y-auto rounded-xl border border-line bg-canvas/50 p-3">
+            {ref && (
+              <div className="space-y-1">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-muted">
+                  Référentiels
+                </div>
+                {ligne('Zones de dénombrement', ref.zones_denombrement)}
+                {ligne('Localités', ref.localites)}
+                {ligne('Niveaux d’instruction', ref.niveaux_instruction)}
+                {ligne('Modes de faire-valoir', ref.modes_faire_valoir)}
+                {ligne('Quartiers', ref.quartiers)}
               </div>
             )}
-            {bilans.denombrements && (
-              <div>
-                Denombrements : {bilans.denombrements.crees ?? 0} créés,{' '}
-                {bilans.denombrements.mis_a_jour ?? 0} mis à jour
+
+            <div className="space-y-1 border-t border-line pt-2">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-muted">
+                Données métier
               </div>
-            )}
-            {bilans.menages && (
-              <div>
-                Ménages : {bilans.menages.crees ?? 0} créés,{' '}
-                {bilans.menages.mis_a_jour ?? 0} mis à jour
-              </div>
-            )}
-            
-            {bilans.exploitants && (
-              <div>
-                Exploitants : {bilans.exploitants.crees ?? 0} créés,{' '}
-                {bilans.exploitants.mis_a_jour ?? 0} mis à jour
-              </div>
-            )}
-            {bilans.pieces_justificatifs && (
-              <div>
-                Pieces Justificatives: {bilans.pieces_justificatifs.crees ?? 0} créés,{' '}
-                {bilans.pieces_justificatifs.mis_a_jour ?? 0} mis à jour
-              </div>
-            )}
-            {bilans.parcelles && (
-              <div>
-                Parcelles : {bilans.parcelles.crees ?? 0} créées,{' '}
-                {bilans.parcelles.mis_a_jour ?? 0} mises à jour
-              </div>
-            )}
-            {bilans.parcelles_info && (
-              <div>
-                Details des Parcelles : {bilans.parcelles_info.crees ?? 0} créées,{' '}
-                {bilans.parcelles_info.mis_a_jour ?? 0} mises à jour
-              </div>
-            )}
+              {ligne('Ménages', bilans.menages)}
+              {ligne('Dénombrements', bilans.denombrements)}
+              {ligne('Exploitants', bilans.exploitants)}
+              {ligne('Pièces justificatives', bilans.pieces_justificatifs)}
+              {ligne('Parcelles', bilans.parcelles)}
+              {ligne('Géoréférencements', bilans.georeferencements)}
+              {ligne('Infos parcelles', bilans.parcelles_info)}
+              {ligne('Enquêtes', bilans.enquetes)}
+            </div>
           </div>
         )}
 

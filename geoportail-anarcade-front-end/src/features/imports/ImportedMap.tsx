@@ -9,6 +9,7 @@ import { BASE_STYLE, applyBasemap } from '../carte/baseStyle'
 import { geometryBounds, mergeBounds, type Bbox } from '../../lib/geo'
 import { useUi } from '../../lib/store'
 import { useImports } from './importStore'
+import { s } from '../parcels/pdf/ParcelPdf'
 
 const CI_BOUNDS: Bbox = [-8.6, 4.3, -2.5, 10.75]
 const COLOR: any = [
@@ -21,6 +22,7 @@ const COLOR: any = [
 ]
 
 export default function ImportedMap() {
+  const parcelleCount = useImports((s)=>s.parcellCount)
   const ref = useRef<MapRef>(null)
   const features = useImports((s) => s.features)
   const files = useImports((s) => s.files)
@@ -107,20 +109,19 @@ export default function ImportedMap() {
 
       <div className="pointer-events-none absolute left-4 top-4 rounded-xl bg-white px-4 py-3 shadow">
         <div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.14em] text-brand-700">
-          <span className="size-2 rounded-full bg-brand-600" /> Importées
+          <span className="size-2 rounded-full bg-brand-600" /> Parcelles en Base de données
         </div>
-        <div className="mt-1 text-3xl font-semibold leading-none">{features.length}</div>
+        <div className="mt-1 text-3xl font-semibold leading-none">{parcelleCount=== null? '....' :parcelleCount.toLocaleString('fr-FR') }</div>
       </div>
 
       {okFiles.length > 0 && (
         <div className="absolute bottom-10 left-4 max-w-[260px] rounded-xl bg-white p-3 text-xs shadow">
           <div className="mb-2 text-[10px] tracking-widest text-muted">LÉGENDE</div>
-            {okFiles.map((f) => (
-                <div key={f.id} className="mb-1 flex items-center gap-2">
+            
+                <div className="mb-1 flex items-center gap-2">
                     <span className="size-3 shrink-0 rounded-sm border border-black/20" style={{ background:  '#2563eb' }} />
                     <span className="truncate">Nouvelle parcelle</span>
                 </div>
-          ))}
           <div className="flex items-center gap-2">
             <span className="size-3 shrink-0 rounded-sm border border-black/20" style={{ background: '#ef4444' }} />
             Parcelle en erreur

@@ -13,7 +13,7 @@ import { useAuth,useIsSuperAdmin,useCan} from '../features/admin/auth'
 import {capitalize} from '../lib/function'
 
 import { useEffect } from 'react'
-
+import ThemeToggle from '../components/ThemeToggle'
 
 const nav = [
   { to: '/denombrements', label: 'Dénombrements', icon: ClipboardList ,droit:"voir_denombrement"},
@@ -83,6 +83,7 @@ export default function Layout() {
         </nav>
 
         <div className="ml-auto flex items-center gap-4">
+         
             {canImport && (
                 <button onClick={openImport} className="flex items-center gap-2 rounded-lg border border-line px-4 py-2 text-sm font-medium hover:bg-canvas">
                     <Upload size={16} /> Importer des données validées
@@ -98,6 +99,7 @@ export default function Layout() {
                 </div>
               <button onClick={logout} className="rounded-lg border border-line px-3 py-1.5 text-xs font-medium hover:bg-canvas">Déconnexion</button>
         </div>
+        <ThemeToggle/>
       </div>
       </header>
 

@@ -83,8 +83,8 @@ async function buildExploitantPdf(
     ? await loadPhoto(d.exploitant.photo_url)
     : null
 
-  const pieceImages = await Promise.all(
-    d.pieces.map((p) => (p.photo_url ? loadPhoto(p.photo_url) : Promise.resolve(null))),
+   const pieceImages = await Promise.all(
+    d.pieces.map((p) => Promise.all(p.photos.map((u) => loadPhoto(u)))),
   )
 
   const basemap =
@@ -92,12 +92,12 @@ async function buildExploitantPdf(
 
   const geometries = d.parcelles.map((pc) => pc.geometrie)
 
-  const overviewMap = await renderMapImage(geometries, {
-    basemap,
-    width: 1600,
-    height: 740,
-    showParcels: options.layers.parcels,
-  })
+  // const overviewMap = await renderMapImage(geometries, {
+  //   basemap,
+  //   width: 1600,
+  //   height: 740,
+  //   showParcels: options.layers.parcels,
+  // })
 
   const parcelMaps = Object.fromEntries(
     await Promise.all(
@@ -122,7 +122,7 @@ async function buildExploitantPdf(
       generatedAt={new Date()}
       mapOptions={options}
       mapImages={{
-        overview: overviewMap,
+        overview: null,
         parcels: parcelMaps,
       }}
       pieceImages={pieceImages}

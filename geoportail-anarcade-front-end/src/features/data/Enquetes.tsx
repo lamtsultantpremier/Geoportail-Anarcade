@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useMemo, useState } from 'react'
 import {
   Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, LabelList,
   ResponsiveContainer, Tooltip, XAxis, YAxis,
@@ -6,6 +6,8 @@ import {
 import { titleCase } from '../../lib/format'
 import { useFilters } from '../filters/useFilters'
 import { useEnquetes } from './useEnquetes'
+import {Phone, Search, User} from 'lucide-react'
+import { formatPhone } from '../../lib/format'
 
 const nf = new Intl.NumberFormat('fr-FR')
 const nf1 = new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 1 })
@@ -33,14 +35,24 @@ function Card({ title, subtitle, insight, busy, children }: {
 }
 
 export default function Enquetes() {
-  const { filters } = useFilters()
-  const { data, isFetching, isError } = useEnquetes(filters)
 
+  const { filters } = useFilters()
+  
+  const [nom, setNom] = useState('')
+  const [tel, setTel] = useState('')
+  const [applied, setApplied] = useState({ enq_nom: '', enq_tel: '' })
+  const { data, isFetching, isError } = useEnquetes(filters, applied)
+  const submit = (e: React.FormEvent) => {
+    e.preventDefault()
+    setApplied({ enq_nom: nom.trim(), enq_tel: tel.trim() })
+  }
+   const reset = () => { setNom(''); setTel(''); setApplied({ enq_nom: '', enq_tel: '' }) }
+   const searching = Boolean(applied.enq_nom || applied.enq_tel)
   const mois = data?.par_mois ?? []
   const enqueteurs = data?.enqueteurs ?? []
   const resume = data?.resume
   const totalParcelles = resume?.parcelles_avec_enqueteur ?? 0
-
+  const totalHectares = resume?.hectares_total ?? 0
   const top10 = useMemo(
     () => enqueteurs.slice(0, 10).map((e) => ({
       ...e,
@@ -52,6 +64,8 @@ export default function Enquetes() {
   const pic = mois.reduce((best, m) => (m.enquetes > (best?.enquetes ?? -1) ? m : best), mois[0])
   const top5 = enqueteurs.slice(0, 5).reduce((s, e) => s + e.parcelles, 0)
 
+  
+  
   if (isError) {
     return <p className="rounded-lg bg-red-50 p-3 text-sm text-red-700">Impossible de charger le suivi des enquêtes.</p>
   }
@@ -125,24 +139,53 @@ export default function Enquetes() {
 
       <section className="rounded-2xl border border-line bg-white p-5">
         <h2 className="text-sm font-semibold">Détail par enquêteur</h2>
-        <p className="mt-1 text-[13px] text-muted">
-          Les {enqueteurs.length} premiers enquêteurs selon le nombre de parcelles relevées.
+        <form onSubmit={submit} className="mt-3 flex flex-wrap items-end gap-3">
+          <label className="min-w-[220px] flex-1">
+            <span className="mb-1 block text-[12px] font-semibold text-muted">Nom et prénom</span>
+            <span className="flex items-center gap-2 rounded-xl border border-line px-3">
+              <User size={15} className="text-muted" />
+              <input value={nom} onChange={(e) => setNom(e.target.value)} placeholder="Ex. Koné Marie"
+                className="w-full bg-transparent py-2.5 text-sm outline-none" />
+            </span>
+          </label>
+          <label className="min-w-[220px] flex-1">
+            <span className="mb-1 block text-[12px] font-semibold text-muted">Téléphone</span>
+            <span className="flex items-center gap-2 rounded-xl border border-line px-3">
+              <Phone size={15} className="text-muted" />
+              <input value={tel} onChange={(e) => setTel(e.target.value)} placeholder="Ex. 07 48 09 32 15" inputMode="tel"
+                className="w-full bg-transparent py-2.5 text-sm outline-none" />
+            </span>
+          </label>
+          <button type="submit" disabled={!nom.trim() && !tel.trim()}
+            className="flex items-center gap-2 rounded-xl bg-brand-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-brand-700 disabled:opacity-50">
+            <Search size={15} /> Rechercher
+          </button>
+          {searching && (
+            <button type="button" onClick={reset} className="px-2 py-2.5 text-sm font-semibold text-brand-700">Réinitialiser</button>
+          )}
+        </form>
+
+        <p className="mt-3 text-[13px] text-muted">
+          {searching
+            ? `${nf.format(data?.total_trouves ?? 0)} enquêteur(s) trouvé(s) parmi tous les enquêteurs.`
+            : `Les ${enqueteurs.length} premiers enquêteurs selon le nombre de parcelles relevées. Utilisez la recherche pour en trouver un autre.`}
         </p>
         <div className={`mt-4 max-h-[420px] overflow-auto rounded-xl border border-line ${isFetching ? 'opacity-60' : ''}`}>
           <table className="w-full min-w-[640px] text-sm">
             <thead className="sticky top-0 bg-brand-50 text-left text-[12px]">
               <tr>
                 <th className="px-4 py-3 font-semibold">Enquêteur</th>
+                <th className="px-4 py-3 font-semibold">Téléphone</th>
                 <th className="px-4 py-3 font-semibold">Code</th>
                 <th className="px-4 py-3 font-semibold">Parcelles</th>
                 <th className="px-4 py-3 font-semibold">Exploitants</th>
                 <th className="px-4 py-3 font-semibold">Superficie (ha)</th>
-                <th className="px-4 py-3 font-semibold">Part</th>
+                <th className="px-4 py-3 font-semibold">Part des hectares</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-line">
               {enqueteurs.map((e, i) => {
-                const part = totalParcelles ? (100 * e.parcelles) / totalParcelles : 0
+                const part = totalHectares > 0 ? (100 * e.hectares) / totalHectares : 0
                 return (
                   <tr key={e.id}>
                     <td className="px-4 py-2.5 font-medium">
@@ -150,15 +193,21 @@ export default function Enquetes() {
                         style={{ background: PAL[i % PAL.length] }} />
                       {titleCase(e.nom) || <span className="italic text-muted">Nom non renseigné</span>}
                     </td>
+                    <td className="whitespace-nowrap px-4 py-2.5">{formatPhone(e.contact) || '—'}</td>
                     <td className="px-4 py-2.5 font-mono text-[12px] text-muted">{e.code ?? '—'}</td>
                     <td className="px-4 py-2.5">{nf.format(e.parcelles)}</td>
                     <td className="px-4 py-2.5">{nf.format(e.exploitants)}</td>
                     <td className="px-4 py-2.5">{nf2.format(e.hectares)}</td>
                     <td className="px-4 py-2.5">
                       <div className="flex items-center gap-2">
-                        <div className="h-2 w-20 overflow-hidden rounded-full bg-line">
-                          <div className="h-full rounded-full" style={{ width: `${part}%`, background: PAL[i % PAL.length] }} />
-                        </div>
+                          <div className="h-2 w-20 overflow-hidden rounded-full bg-line">
+                                <div className="h-full rounded-full"
+                                     style={{
+                                     width: `${Math.min(100, Math.max(0, part))}%`,
+                                     background: PAL[i % PAL.length]
+                                    }}
+                                  />
+                            </div>
                         <span className="w-12 text-[12px] text-muted">{nf1.format(part)} %</span>
                       </div>
                     </td>

@@ -68,3 +68,12 @@ export async function downloadAuth(path: string, filename: string) {
   document.body.appendChild(a); a.click(); a.remove()
   setTimeout(() => URL.revokeObjectURL(url), 10_000)
 }
+export async function apiUpload<T>(path: string, formData: FormData): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    method: 'POST',
+    headers: headers(/* sans Content-Type : le browser pose le boundary */),
+    body: formData,
+  })
+  if (!res.ok) await fail(res)
+  return res.json()
+}
