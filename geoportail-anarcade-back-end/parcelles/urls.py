@@ -1,4 +1,3 @@
-from parcelles import views
 from parcelles.views import (
     liste_regions_avec_parcelles,
     liste_departements_avec_parcelles,
@@ -62,7 +61,13 @@ from parcelles.views import (
     import_excel_detail,
     synchroniser,
     synchroniser_matches,
-    synchroniser_publier,   
+    synchroniser_publier,
+    photos_analyser,
+    photos_enregistrer,
+    pieces_analyser,
+    pieces_enregistrer,
+    parcelles_count
+
 )
 """
 URL configuration for config project.
@@ -194,5 +199,16 @@ urlpatterns = [
 
     path("synchroniser/", synchroniser, name="synchroniser"),
     path("synchroniser/<int:id_lot_excel>/matches/", synchroniser_matches, name="synchroniser-matches"),
-    path("synchroniser/publier/", synchroniser_publier, name="synchroniser-publier"),   
+    path("synchroniser/publier/", synchroniser_publier, name="synchroniser-publier"),
+
+    #----------------Import photos pour association-----------------#
+    path("photos/analyser/", photos_analyser, name="photos-analyser"),
+    path("photos/enregistrer/", photos_enregistrer, name="photos-enregistrer"),   
+
+    #----------------- Pieces justificatifs-------------------
+    path("pieces/analyser/", pieces_analyser, name="pieces-analyser"),
+    path("pieces/enregistrer/", pieces_enregistrer, name="pieces-enregistrer"), 
+
+    #----------- Total Parcelles -----------------#
+    path("parcelles/count",parcelles_count,name='parcelles_count')    
 ]

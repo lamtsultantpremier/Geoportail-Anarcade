@@ -457,11 +457,11 @@ class PieceJustificatif(models.Model):
     code_expl = models.CharField(max_length=255, blank=True, null=True)
     type_piece = models.CharField(max_length=255, blank=True, null=True)
     numero_piece = models.CharField(max_length=255, blank=True, null=True)
-    chemin_photo = models.CharField(max_length=255, blank=True, null=True)
+    chemin_photo = models.TextField(blank=True, null=True)
     date_enregistrement = models.DateTimeField(blank=True, null=True)
-
+    nb_pieces = models.PositiveSmallIntegerField(null=True,blank=True)
     class Meta:
-        managed = False
+        managed = True
         db_table = 'piece_justificatif'
 
 

@@ -155,3 +155,6 @@ REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": ["rest_framework.authentication.TokenAuthentication"],
 }
 BACKUP_DIR = BASE_DIR / "sauvegardes"      # dossier des sauvegardes
+# Dossier des photos exploitants
+PHOTOS_EXPLOITANTS_DIR = "photos/exploitants"
+PIECES_DIR = "pieces"

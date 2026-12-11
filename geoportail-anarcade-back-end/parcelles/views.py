@@ -12,10 +12,10 @@ from openpyxl.cell import WriteOnlyCell
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
-
+import shutil
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
-
+import base64
 from django.db.models.functions import Coalesce
 
 from django.db import connection
@@ -99,7 +99,8 @@ import zipfile
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 import shapefile  # pyshp
-
+from django.core.files.storage import default_storage
+from django.core.files.base import ContentFile
 
 from django.db import IntegrityError, transaction,connection
 from django.utils import timezone
@@ -1314,8 +1315,8 @@ def fiche_exploitant(request, id_expl):
 
     data["pieces"] = [
         {
-            "type": p.type_piece, "numero": p.numero_piece, "chemin": p.chemin_photo,
-            "photo_url": _url_photo(p.chemin_photo),
+            "type": p.type_piece, "numero": p.numero_piece,
+            "photos": [u for u in (_url_photo(c) for c in _chemins_photos(p.chemin_photo)) if u],
             "date": p.date_enregistrement.isoformat() if p.date_enregistrement else None,
         }
         for p in PieceJustificatif.objects.filter(id_expl=e.id_expl).order_by("-date_enregistrement")
@@ -1624,6 +1625,17 @@ def _mois_suivant(d):
 @api_view(["GET"])
 def donnees_enquetes(request):
     parcelles = parcelles_filtrees(request.query_params)
+    # Superficie totale de toutes les parcelles correspondant aux filtres
+    total_hectares = parcelles.aggregate(
+                total=Sum("superficie_ha")
+            )["total"] or 0
+
+    nom_q = request.query_params.get("enq_nom", "").strip()
+    tel_q = re.sub(r"\D", "", request.query_params.get("enq_tel", ""))
+    if tel_q.startswith("225") and len(tel_q) > 8:
+        tel_q = tel_q[3:]
+    recherche = bool(nom_q or tel_q)
+
     aujourdhui = date.today()
 
     # Enquêtes menées auprès des exploitants de la zone (dates plausibles uniquement)
@@ -1647,11 +1659,20 @@ def donnees_enquetes(request):
             par_mois.append({"mois": mois.strftime("%Y-%m"), "enquetes": comptes.get(mois, 0)})
             mois = _mois_suivant(mois)
 
-    # Parcelles par enquêteur
+    # Parcelles par enquêteur : le filtre s'applique à TOUS les enquêteurs avant la coupe
     avec_enqueteur = parcelles.filter(id_enqt__isnull=False).order_by()
+    for mot in nom_q.split()[:5]:
+        avec_enqueteur = avec_enqueteur.filter(id_enqt__nom_pren_enqt__icontains=mot)
+    if tel_q:
+        avec_enqueteur = avec_enqueteur.annotate(
+            tel_propre=Replace(
+                Replace(Replace(Replace("id_enqt__cont_enqt", Value(" "), Value("")),
+                                Value("."), Value("")), Value("+"), Value("")), Value("-"), Value(""))
+        ).filter(tel_propre__contains=tel_q)
+
     lignes = list(
         avec_enqueteur
-        .values("id_enqt", "id_enqt__nom_pren_enqt", "id_enqt__code_enqt")
+        .values("id_enqt", "id_enqt__nom_pren_enqt", "id_enqt__code_enqt", "id_enqt__cont_enqt")
         .annotate(
             parcelles=Count("id_parc"),
             exploitants=Count("id_expl", distinct=True),
@@ -1660,12 +1681,14 @@ def donnees_enquetes(request):
         .order_by("-parcelles")
     )
     total_parcelles = sum(l["parcelles"] for l in lignes)
+    limite = 200 if recherche else LIMITE_ENQUETEURS
 
     return Response({
         "resume": {
             "enquetes": sum(comptes.values()),
             "enqueteurs": len(lignes),
             "parcelles_avec_enqueteur": total_parcelles,
+           "hectares_total": round(float(total_hectares), 2),
         },
         "par_mois": par_mois,
         "enqueteurs": [
@@ -1673,11 +1696,12 @@ def donnees_enquetes(request):
                 "id": l["id_enqt"],
                 "nom": l["id_enqt__nom_pren_enqt"],
                 "code": l["id_enqt__code_enqt"],
+                "contact": l["id_enqt__cont_enqt"],
                 "parcelles": l["parcelles"],
                 "exploitants": l["exploitants"],
                 "hectares": round(float(l["hectares"] or 0), 2),
             }
-            for l in lignes[:LIMITE_ENQUETEURS]
+            for l in lignes[:limite]
         ],
     })
 
@@ -2406,21 +2430,81 @@ def import_detail(request, id_lot):
 def import_geojson(request, id_lot):
     lot = get_object_or_404(ImportLot, pk=id_lot)
     features = []
+
+    # ---------- Après publication : uniquement parcelle_correcte ----------
+    if lot.statut == "publie":
+        # Parcelles publiées via la synchro de ce lot SIG
+        matches = (
+            SynchronisationMatch.objects
+            .filter(lot_sig=lot, statut="publie", id_parc_publie__isnull=False)
+            .select_related("import_parcelle")
+        )
+        ids_parc = [m.id_parc_publie for m in matches if m.id_parc_publie]
+
+        # Secours : par UUID si id_parc_publie non renseigné
+        uuids = [
+            m.uuid for m in matches
+            if m.uuid and not m.id_parc_publie
+        ]
+
+        qs = ParcelleCorrecte.objects.all()
+        if ids_parc and uuids:
+            qs = qs.filter(Q(id_parc__in=ids_parc) | Q(uuid_parcelle__in=uuids))
+        elif ids_parc:
+            qs = qs.filter(id_parc__in=ids_parc)
+        elif uuids:
+            qs = qs.filter(uuid_parcelle__in=uuids)
+        else:
+            qs = qs.none()
+
+        for pc in qs.annotate(geojson=AsGeoJSON("geom_parc")):
+            try:
+                geometrie = json.loads(pc.geojson) if pc.geojson else None
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not geometrie:
+                continue
+
+            features.append({
+                "type": "Feature",
+                "geometry": geometrie,
+                "properties": {
+                    "rang": pc.id_parc,
+                    "code": pc.code_parc,
+                    "cree_le":lot.cree_le,
+                    "statut": "publiee",
+                    "messages": [],
+                    "superficie_ha": None,
+                    "proprietes": {
+                        "code": pc.code_parc,
+                        "uuid_parcelle": pc.uuid_parcelle,
+                    },
+                },
+            })
+
+        return Response({"type": "FeatureCollection", "features": features})
+
+    # ---------- Avant publication : tout le lot SIG (comportement actuel) ----------
     for p in lot.parcelles.all():
         try:
             geometrie = json.loads(p.geojson)
-        except ValueError:
+        except (TypeError, ValueError):
             continue
         if geometrie.get("type") not in ("Polygon", "MultiPolygon"):
             continue
         features.append({
-            "type": "Feature", "geometry": geometrie,
+            "type": "Feature",
+            "geometry": geometrie,
             "properties": {
-                "rang": p.rang, "code": p.code, "statut": p.statut, "messages": p.messages,
+                "rang": p.rang,
+                "code": p.code,
+                "statut": p.statut,
+                "messages": p.messages,
                 "superficie_ha": float(p.superficie_ha) if p.superficie_ha is not None else None,
                 "proprietes": p.proprietes,
             },
         })
+
     return Response({"type": "FeatureCollection", "features": features})
 
 @api_view(["POST"])
@@ -4556,118 +4640,10 @@ def synchroniser_matches(request, id_lot_excel):
     })
 
 
-def _val(donnees: dict, *cles):
-    """Récupère la première valeur non vide parmi plusieurs noms de colonnes possibles."""
-    for c in cles:
-        v = donnees.get(c)
-        if v is not None and str(v).strip() != "":
-            return str(v).strip()
-    return None
-
-
-def peupler_menages_depuis_excel(lot_excel: ImportExcelLot) -> dict:
-    """
-    Crée / met à jour les ménages à partir des classeurs
-    denombrements + exploitants du lot Excel.
-    Retourne un petit bilan.
-    """
-    denombrements = list(
-        StagingDenombrementExcel.objects.filter(lot=lot_excel)
-    )
-    exploitants = list(
-        StagingExploitantExcel.objects.filter(lot=lot_excel)
-    )
-
-    # Index exploitants par code / numéro de ménage
-    expl_par_menage = {}
-    for ex in exploitants:
-        data = ex.donnees or {}
-        code_men = (
-            ex.code_menage
-            or _val(data, "Q.14 Numero du menage", "Code menage", "code_menage")
-        )
-        if code_men and code_men not in expl_par_menage:
-            expl_par_menage[code_men] = data
-
-    # Index quartiers par libellé (déjà en base)
-    quartiers = {
-        (q.lib_quar or "").strip().lower(): q
-        for q in Quartier.objects.all()
-        if q.lib_quar
-    }
-
-    crees, maj, ignores, sans_quartier = 0, 0, 0, 0
-    vus = set()  # équivalent DISTINCT ON (code_men)
-
-    with transaction.atomic():
-        for den in denombrements:
-            d = den.donnees or {}
-
-            code_men = (
-                den.code_menage
-                or _val(d, "Q.15 Numero du menage", "Code menage", "code_menage")
-            )
-            if not code_men or code_men in vus:
-                ignores += 1
-                continue
-            vus.add(code_men)
-
-            # Quartier
-            lib_quar = _val(d, "Q.13 Quartier/Campement", "Quartier/Campement", "quartier")
-            quartier = quartiers.get((lib_quar or "").lower()) if lib_quar else None
-            if not quartier:
-                sans_quartier += 1
-                # On peut choisir d'ignorer le ménage ou de l'insérer sans id_quar
-                # Ici on ignore pour rester fidèle à ton INNER JOIN
-                continue
-
-            ex = expl_par_menage.get(code_men, {})
-
-            defaults = {
-                "nom_chef": _val(d, "Q.17 Nom du chef de menage"),
-                "pren_chef": _val(d, "Q.18 Prenom du chef de menage"),
-                "cont_chef": _val(d, "Q.19 Contact du chef de menage"),
-                "nb_enfant": _val(ex, "Q.53 Nb enfants"),
-                "nb_femme": _val(ex, "Q.56 Nb femmes dans le menage"),
-                "id_quar": quartier,
-                "nb_personne_en_charge": _val(ex, "Q.55 Nb personnes a charge"),
-                "nb_personne_menage": _val(ex, "Q.52 Nb personnes du menage"),
-                "nb_enfant_scolarise": _val(ex, "Q.54 Nb enfants scolarises"),
-                "type_batiment": _val(ex, "Q.57 Types de batiment"),
-                "materiaux_principal_murs": _val(ex, "Q.58 Materiau principal des murs"),
-                "materiaux_principal_toit": _val(ex, "Q.59 Materiau principal du toit"),
-                "type_sanitaire": _val(ex, "Q.60 Type de sanitaire"),
-                "source_combustible": _val(ex, "Q.61 Source de combustible"),
-                "source_eclairage": _val(ex, "Q.62 Source d'eclairage"),
-                "source_eau": _val(ex, "Q.63 Source d'eau"),
-                "nb_exploitant": _val(d, "Q.20 Nombre d'exploitants d'anacarde"),
-                "a_exploitant_anarcade": _val(
-                    d, "Q.16 Y a-t-il des exploitants d'anacarde dans le menage ?"
-                ),
-                "distance_infr_sante": _val(ex, "Q.73 Distance sante (km)"),
-                "distance_etabl_scol": _val(ex, "Q.77 Distances aux etablissements"),
-            }
-
-            obj, created = Menage.objects.update_or_create(
-                code_men=code_men,
-                defaults=defaults,
-            )
-            if created:
-                crees += 1
-            else:
-                maj += 1
-
-    return {
-        "crees": crees,
-        "mis_a_jour": maj,
-        "ignores": ignores,
-        "sans_quartier": sans_quartier,
-        "total_uniques": len(vus),
-    }
-
 # Peupler la table exploitant
-def _val(donnees: dict, *cles):
-    """Première valeur non vide parmi plusieurs noms de colonnes possibles."""
+def _val(donnees, *cles):
+    if not donnees:
+        return None
     for c in cles:
         v = donnees.get(c)
         if v is not None and str(v).strip() != "":
@@ -4676,18 +4652,15 @@ def _val(donnees: dict, *cles):
 
 
 def _parse_date(val):
-    """Convertit une date texte en date Python, ou None."""
     if not val:
         return None
     val = str(val).strip()
-    if not val:
-        return None
     for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"):
         try:
             return datetime.strptime(val, fmt).date()
         except ValueError:
             continue
-    return 
+    return None
 
 def _parse_int(val):
     if val is None:
@@ -4698,643 +4671,800 @@ def _parse_int(val):
         return None
 
 
-def peupler_exploitants_depuis_excel(lot_excel: ImportExcelLot) -> dict:
-    """
-    Crée / met à jour les exploitants à partir du classeur exploitants.
-    Les ménages doivent déjà exister (peupler_menages_depuis_excel avant).
-    """
-    lignes = list(StagingExploitantExcel.objects.filter(lot=lot_excel))
+# =====================================================================
+# 3. zones de denombrement
+# =====================================================================
+def peupler_zones_denombrement_depuis_excel(lot_excel):
+    """zone_denombrement.code_zone ← Q.11 Numero ZD (dénombrements)"""
+    codes = set()
+    for row in StagingDenombrementExcel.objects.filter(lot=lot_excel).only("donnees"):
+        data = row.donnees or {}
+        code = _val(data, "Q.11 Numero ZD", "Numero ZD", "code_zone")
+        if code:
+            codes.add(str(code).strip())
 
-    # Index ménages par code_men
-    menages = {
-        m.code_men: m
-        for m in Menage.objects.all()
-        if m.code_men
+    if not codes:
+        return {"crees": 0,"existants": 0}
+
+    existants = set(
+        ZoneDenombrement.objects.filter(code_zone__in=codes)
+        .values_list("code_zone", flat=True)
+    )
+    # normaliser pour la comparaison
+    existants_norm = {str(c).strip() for c in existants}
+    a_creer = [
+        ZoneDenombrement(code_zone=c)
+        for c in codes
+        if c not in existants_norm 
+    ]
+    if not a_creer:
+        return {"crees": 0, "existants": len(existants_norm)}
+
+    with connection.cursor() as cur:
+        cur.execute(
+            """
+            SELECT setval(
+              pg_get_serial_sequence('zone_denombrement', 'id_zone'),
+              COALESCE((SELECT MAX(id_zone) FROM zone_denombrement), 1),
+              true
+            )
+            """
+        )
+    
+    # ignore_conflicts au cas où (PostgreSQL)
+    ZoneDenombrement.objects.bulk_create(
+        a_creer, batch_size=500, ignore_conflicts=True
+    )
+
+    return {"crees": len(a_creer),
+        "existants": len(existants_norm)}
+
+
+# =====================================================================
+# 3. Localites
+# =====================================================================
+def peupler_localites_depuis_excel(lot_excel):
+    """
+    localite (lib_loc, id_s_pref, id_zone_denombrement)
+    DISTINCT ON lib_loc — uniquement si absente.
+    """
+    sous_prefs = {
+        (sp.lib_s_pref or "").strip().lower(): sp.id_s_pref
+        for sp in SousPrefecture.objects.all()
+        if sp.lib_s_pref
+    }
+    zones = {
+        (z.code_zone or "").strip(): z.id_zone
+        for z in ZoneDenombrement.objects.all()
+        if z.code_zone
     }
 
-    # Index niveaux d'instruction par libellé
-    niveaux = {
-        (n.lib_niv or "").strip().lower(): n
+    # lib_loc → meilleure ligne (DISTINCT ON)
+    candidats = {}
+    for row in StagingDenombrementExcel.objects.filter(lot=lot_excel).only("donnees"):
+        data = row.donnees or {}
+        lib_loc = _val(data, "Q.12 Localite", "Localite")
+        if not lib_loc:
+            continue
+        key = lib_loc.strip()
+        if key in candidats:
+            continue
+
+        lib_sp = _val(data, "Q.9 Sous-prefecture", "Sous-prefecture")
+        code_zd = _val(data, "Q.11 Numero ZD", "Numero ZD")
+        id_sp = sous_prefs.get((lib_sp or "").lower()) if lib_sp else None
+        id_zone = zones.get((code_zd or "").strip()) if code_zd else None
+
+        # INNER JOIN sous_prefecture + zone dans ton SQL
+        if not id_sp or not id_zone:
+            continue
+
+        candidats[key] = {
+            "lib_loc": key,
+            "id_s_pref_id": id_sp,
+            "id_zone_denombrement_id": id_zone,
+        }
+
+    if not candidats:
+        return {"crees": 0}
+
+    existants = set(
+        Localite.objects.filter(lib_loc__in=list(candidats.keys()))
+        .values_list("lib_loc", flat=True)
+    )
+    a_creer = [
+        Localite(
+            lib_loc=v["lib_loc"],
+            id_s_pref_id=v["id_s_pref_id"],
+            id_zone_denombrement_id=v["id_zone_denombrement_id"],
+        )
+        for k, v in candidats.items()
+        if k not in existants
+    ]
+    if a_creer:
+        Localite.objects.bulk_create(a_creer, batch_size=500)
+
+    return {"crees": len(a_creer)}
+
+
+# =====================================================================
+# 3. Niveaux d' instruction
+# =====================================================================
+def peupler_niveaux_instruction_depuis_excel(lot_excel):
+    """niveau_instruction.lib_niv ← Q.41 (exploitants)"""
+    libs = set()
+    for row in StagingExploitantExcel.objects.filter(lot=lot_excel).only("donnees"):
+        data = row.donnees or {}
+        lib = _val(data, "Q.41 Niveau d'instruction", "Niveau d'instruction")
+        if lib:
+            libs.add(lib)
+
+    if not libs:
+        return {"crees": 0}
+
+    existants = {
+        (n.lib_niv or "").strip().lower()
+        for n in NiveauInstruction.objects.filter(lib_niv__in=list(libs))
+    }
+    # Comparaison insensible à la casse pour éviter doublons "Primaire"/"primaire"
+    existants_all = {
+        (n.lib_niv or "").strip().lower()
         for n in NiveauInstruction.objects.all()
         if n.lib_niv
     }
 
-    crees, maj, ignores, sans_menage = 0, 0, 0, 0
-    vus = set()  # DISTINCT ON (code_expl)
+    a_creer = []
+    vus = set()
+    for lib in libs:
+        k = lib.strip().lower()
+        if k in existants_all or k in vus:
+            continue
+        vus.add(k)
+        a_creer.append(NiveauInstruction(lib_niv=lib.strip()))
 
-    with transaction.atomic():
-        for row in lignes:
-            data = row.donnees or {}
+    if a_creer:
+        NiveauInstruction.objects.bulk_create(a_creer, batch_size=500)
 
-            code_expl = (
-                row.code_exploitant
-                or _val(data, "Code exploitant", "code_exploitant", "code_expl")
+    return {"crees": len(a_creer)}
+
+
+# =====================================================================
+# 3.Mode Faire Valoir
+# =====================================================================
+def peupler_modes_faire_valoir_depuis_excel(lot_excel):
+    """mode_faire_valoir.lib_mode ← Q.125 (parcelles)"""
+    libs = set()
+    for row in StagingParcelleExcel.objects.filter(lot=lot_excel).only("donnees"):
+        data = row.donnees or {}
+        lib = _val(data, "Q.125 Mode de faire-valoir", "Mode de faire-valoir")
+        if lib:
+            libs.add(lib)
+
+    if not libs:
+        return {"crees": 0}
+
+    existants_all = {
+        (m.lib_mode or "").strip().lower()
+        for m in ModeFaireValoir.objects.all()
+        if m.lib_mode
+    }
+
+    a_creer, vus = [], set()
+    for lib in libs:
+        k = lib.strip().lower()
+        if k in existants_all or k in vus:
+            continue
+        vus.add(k)
+        a_creer.append(ModeFaireValoir(lib_mode=lib.strip()))
+
+    if a_creer:
+        ModeFaireValoir.objects.bulk_create(a_creer, batch_size=500)
+
+    return {"crees": len(a_creer)}
+
+
+# =====================================================================
+# 3. Quartiers
+# =====================================================================
+def peupler_quartiers_depuis_excel(lot_excel):
+    """
+    quartier : uniquement lib_quar absents.
+    Joint localite + infos exploitant (réseaux, internet, santé, banque).
+    """
+    localites = {
+        (l.lib_loc or "").strip().lower(): l.id_loc
+        for l in Localite.objects.all()
+        if l.lib_loc
+    }
+
+    # code_menage → données exploitant (premier trouvé)
+    expl_par_menage = {}
+    for row in StagingExploitantExcel.objects.filter(lot=lot_excel).only(
+        "code_menage", "donnees"
+    ):
+        data = row.donnees or {}
+        code_men = (
+            row.code_menage
+            or _val(data, "Code menage", "Q.14 Numero du menage")
+        )
+        if code_men and code_men not in expl_par_menage:
+            expl_par_menage[code_men] = data
+
+    candidats = {}  # lib_quar → champs
+    for row in StagingDenombrementExcel.objects.filter(lot=lot_excel).only(
+        "code_menage", "donnees"
+    ):
+        data = row.donnees or {}
+        lib_quar = _val(data, "Q.13 Quartier/Campement", "Quartier/Campement")
+        if not lib_quar:
+            continue
+        key = lib_quar.strip()
+        if key in candidats:
+            continue
+
+        lib_loc = _val(data, "Q.12 Localite", "Localite")
+        id_loc = localites.get((lib_loc or "").lower()) if lib_loc else None
+
+        code_men = (
+            row.code_menage
+            or _val(data, "Q.15 Numero du menage", "Code menage")
+        )
+        ex = expl_par_menage.get(code_men, {}) if code_men else {}
+
+        candidats[key] = {
+            "lib_quar": key,
+            "id_loc_id": id_loc,
+            "reseau_accessible": _val(ex, "Q.70 Reseaux mobiles accessibles"),
+            "acces_internet": _val(ex, "Q.71 Acces internet"),
+            "infrastr_sante": _val(ex, "Q.72 Infrastructure de sante a proximite"),
+            "structure_bancaire": _val(ex, "Q.79 Structures bancaires"),
+        }
+
+    if not candidats:
+        return {"crees": 0}
+
+    existants = {
+        (q.lib_quar or "").strip().lower()
+        for q in Quartier.objects.filter(
+            lib_quar__in=[v["lib_quar"] for v in candidats.values()]
+        )
+    }
+    # Sécurité casse
+    existants_all = {
+        (q.lib_quar or "").strip().lower()
+        for q in Quartier.objects.all()
+        if q.lib_quar
+    }
+
+    a_creer = []
+    for key, v in candidats.items():
+        if key.lower() in existants or key.lower() in existants_all:
+            continue
+        a_creer.append(
+            Quartier(
+                lib_quar=v["lib_quar"],
+                id_loc_id=v["id_loc_id"],
+                reseau_accessible=v["reseau_accessible"],
+                acces_internet=v["acces_internet"],
+                infrastr_sante=v["infrastr_sante"],
+                structure_bancaire=v["structure_bancaire"],
             )
-            if not code_expl or code_expl in vus:
-                ignores += 1
-                continue
-            vus.add(code_expl)
+        )
 
-            # Ménage
-            code_men = (
-                row.code_menage
-                or _val(data, "Q.14 Numero du menage", "Code menage", "code_menage")
-            )
-            menage = menages.get(code_men) if code_men else None
-            if not menage:
-                sans_menage += 1
-                # On peut quand même créer l'exploitant sans ménage (LEFT JOIN)
-                # Si tu préfères ignorer, décommente la ligne suivante :
-                # continue
+    if a_creer:
+        Quartier.objects.bulk_create(a_creer, batch_size=500)
 
-            # Niveau d'instruction
-            lib_niv = _val(data, "Q.41 Niveau d'instruction", "Niveau d'instruction")
-            niveau = niveaux.get((lib_niv or "").lower()) if lib_niv else None
+    return {"crees": len(a_creer)}
 
-            defaults = {
-                "nom_expl": _val(data, "Q.34 Nom"),
-                "pren_expl": _val(data, "Q.35 Prenom(s)", "Q.35 Prenom(s)"),
-                "date_nais": _parse_date(_val(data, "Q.36 Date de naissance")),
-                "pays_nais": _val(data, "Q.37 Pays de naissance"),
-                "lieu_nais": _val(data, "Q.38 Lieu de naissance"),
-                "situa_mat": _val(data, "Q.40 Situation matrimoniale"),
-                "profession": _val(data, "Q.42 Profession"),
-                "nationalite": _val(data, "Q.47 Nationalite"),
-                "contacts": _val(data, "Q.50 Contact principal"),
-                "id_men": menage,
-                "id_niv": niveau,
-                "nom_declare": _val(
-                    data, "Q.31 Nom de l'exploitant (declare par representant)"
-                ),
-                "pren_declare": _val(
-                    data, "Q.32 Prenom(s) de l'exploitant (declare par representant)"
-                ),
-                "cont_declare": _val(
-                    data,
-                    "Q.33 Contact principal de l'exploitant (declare par representant)",
-                ),
-                "sexe": _val(data, "Q.39 Sexe"),
-                "formation_agricole": _val(data, "Q.43 A suivi une formation agricole"),
-                "justificatif_identite": _val(data, "Q.45 Justificatif d'identite"),
-                "numero_justicatif": _val(data, "Q.46 Numero du justificatif"),
-                "nb_justificatif_identite": _val(
-                    data, "Q.49 Nb photo(s) du justificatif"
-                ),
-                "a_batiment_stockage": _val(data, "Q.65 A un batiment de stockage"),
-                "capacite_stockage": _val(data, "Q.66 Capacite de stockage (t)"),
-                "a_machine_agricole": _val(data, "Q.67 A des machines agricoles"),
-                "machine_agricole": _val(data, "Q.68 Machines agricoles"),
-                "equipement_sechage": _val(data, "Q.69 Equipements de sechage"),
-                "depense_sante": _val(data, "Q.75 Depenses de sante (FCFA)"),
-                "a_compte_bancaire": _val(data, "Q.78 A un compte bancaire"),
-                "raison_absence_compte_bancaire": _val(
-                    data, "Q.80 Raisons de l'absence de compte"
-                ),
-                "raison_absence_compte_mobile_money": _val(
-                    data, "Q.83 Raisons de l'absence de mobile money"
-                ),
-                "a_deja_utilise_compte_mobile_money": _val(
-                    data, "Q.84 A deja utilise le mobile money"
-                ),
-                "montant_mensuel_transaction": _val(
-                    data, "Q.86 Montant mensuel des transactions (FCFA)"
-                ),
-                "montant_max_transaction": _val(
-                    data, "Q.87 Montant max des transactions (FCFA)"
-                ),
-                "benificie_cmu": _val(data, "Q.87a Beneficie de la CMU"),
-                "numero_securite_social": _val(
-                    data, "Q.87b Numero de securite sociale"
-                ),
-                "appartient_a_organisation_producteur": _val(
-                    data, "Q.88 Appartient a une organisation de producteurs"
-                ),
-                "type_organisation": _val(data, "Q.89 Type d'organisation"),
-                "specialisation_organisation": _val(
-                    data, "Q.90 Specialisation de l'organisation"
-                ),
-                "participe_a_tontine": _val(data, "Q.91 Participe a une tontine"),
-                "type_tontine": _val(data, "Q.92 Type de tontine"),
-                "montant_tontine": _val(data, "Q.93 Montant de la tontine (FCFA)"),
-                "nb_brouette": _val(data, "Q.100 Petits outils — Brouette (total)"),
-                "nb_machette": _val(data, "Q.100 Petits outils — Machettes (total)"),
-                "nb_atomisateur": _val(
-                    data, "Q.100 Petits outils — Atomiseur (total)"
-                ),
-                "nb_bascule": _val(data, "Q.100 Petits outils — Bascule (total)"),
-                "nb_tronconneuse": _val(
-                    data, "Q.100 Petits outils — Tronconneuse (total)"
-                ),
-                "nb_atomobile": _val(data, "Q.101 Transport — Automobile (total)"),
-                "nb_motocyclette": _val(
-                    data, "Q.101 Transport — Motocyclette (total)"
-                ),
-                "nb_tricycle": _val(data, "Q.101 Transport — Tricycle (total)"),
-                "nb_animaux_trait": _val(
-                    data, "Q.101 Transport — Animaux de trait (total)"
-                ),
-                "nb_charette": _val(data, "Q.101 Transport — Charrette (total)"),
-                "nb_autre_materiel": _val(
-                    data, "Q.101 Transport — Autres materiels (total)"
-                ),
-                "exploitant_est_representant": _val(
-                    data, "Q.16 Etes-vous l'exploitant ?"
-                ),
-                "nom_representant": _val(data, "Q.18 Nom du representant"),
-                "prenom_representant": _val(data, "Q.19 Prenom(s) du representant"),
-                "contact_representant": _val(
-                    data, "Q.29 Contact principal du representant"
-                ),
-                "compte_mobile": _val(data, "Q.82 Comptes mobile money"),
-                "nb_bicyclette": _val(
-                    data, "Q.101 Transport — Bicyclette (total)"
-                ),
-            }
 
-            obj, created = Exploitant.objects.update_or_create(
-                code_expl=code_expl,
-                defaults=defaults,
-            )
-            if created:
-                crees += 1
-            else:
-                maj += 1
-    
+# =====================================================================
+# 3. EXPLOITANTS
+# =====================================================================
+def peupler_exploitants_depuis_excel(lot_excel):
+    lignes = list(StagingExploitantExcel.objects.filter(lot=lot_excel))
+
+    menages = {m.code_men: m.id_men for m in Menage.objects.all() if m.code_men}
+    niveaux = {
+        (n.lib_niv or "").strip().lower(): n.id_niv
+        for n in NiveauInstruction.objects.all() if n.lib_niv
+    }
+
+    entries, vus = [], set()
+    sans_menage = 0
+    for row in lignes:
+        data = row.donnees or {}
+        code_expl = row.code_exploitant or _val(data, "Code exploitant", "code_exploitant")
+        if not code_expl or code_expl in vus:
+            continue
+        vus.add(code_expl)
+
+        code_men = row.code_menage or _val(data, "Q.14 Numero du menage", "Code menage")
+        id_men = menages.get(code_men) if code_men else None
+        if not id_men:
+            sans_menage += 1
+
+        lib_niv = _val(data, "Q.41 Niveau d'instruction")
+        id_niv = niveaux.get((lib_niv or "").lower()) if lib_niv else None
+
+        entries.append({
+            "code_expl": code_expl,
+            "nom_expl": _val(data, "Q.34 Nom"),
+            "pren_expl": _val(data, "Q.35 Prenom(s)"),
+            "date_nais": _parse_date(_val(data, "Q.36 Date de naissance")),
+            "pays_nais": _val(data, "Q.37 Pays de naissance"),
+            "lieu_nais": _val(data, "Q.38 Lieu de naissance"),
+            "situa_mat": _val(data, "Q.40 Situation matrimoniale"),
+            "profession": _val(data, "Q.42 Profession"),
+            "nationalite": _val(data, "Q.47 Nationalite"),
+            "contacts": _val(data, "Q.50 Contact principal"),
+            "id_men_id": id_men,
+            "id_niv_id": id_niv,
+            "nom_declare": _val(data, "Q.31 Nom de l'exploitant (declare par representant)"),
+            "pren_declare": _val(data, "Q.32 Prenom(s) de l'exploitant (declare par representant)"),
+            "cont_declare": _val(data, "Q.33 Contact principal de l'exploitant (declare par representant)"),
+            "sexe": _val(data, "Q.39 Sexe"),
+            "formation_agricole": _val(data, "Q.43 A suivi une formation agricole"),
+            "justificatif_identite": _val(data, "Q.45 Justificatif d'identite"),
+            "numero_justicatif": _val(data, "Q.46 Numero du justificatif"),
+            "nb_justificatif_identite": _val(data, "Q.49 Nb photo(s) du justificatif"),
+            "a_batiment_stockage": _val(data, "Q.65 A un batiment de stockage"),
+            "capacite_stockage": _val(data, "Q.66 Capacite de stockage (t)"),
+            "a_machine_agricole": _val(data, "Q.67 A des machines agricoles"),
+            "machine_agricole": _val(data, "Q.68 Machines agricoles"),
+            "equipement_sechage": _val(data, "Q.69 Equipements de sechage"),
+            "depense_sante": _val(data, "Q.75 Depenses de sante (FCFA)"),
+            "a_compte_bancaire": _val(data, "Q.78 A un compte bancaire"),
+            "raison_absence_compte_bancaire": _val(data, "Q.80 Raisons de l'absence de compte"),
+            "raison_absence_compte_mobile_money": _val(data, "Q.83 Raisons de l'absence de mobile money"),
+            "a_deja_utilise_compte_mobile_money": _val(data, "Q.84 A deja utilise le mobile money"),
+            "montant_mensuel_transaction": _val(data, "Q.86 Montant mensuel des transactions (FCFA)"),
+            "montant_max_transaction": _val(data, "Q.87 Montant max des transactions (FCFA)"),
+            "benificie_cmu": _val(data, "Q.87a Beneficie de la CMU"),
+            "numero_securite_social": _val(data, "Q.87b Numero de securite sociale"),
+            "appartient_a_organisation_producteur": _val(data, "Q.88 Appartient a une organisation de producteurs"),
+            "type_organisation": _val(data, "Q.89 Type d'organisation"),
+            "specialisation_organisation": _val(data, "Q.90 Specialisation de l'organisation"),
+            "participe_a_tontine": _val(data, "Q.91 Participe a une tontine"),
+            "type_tontine": _val(data, "Q.92 Type de tontine"),
+            "montant_tontine": _val(data, "Q.93 Montant de la tontine (FCFA)"),
+            "nb_brouette": _val(data, "Q.100 Petits outils — Brouette (total)"),
+            "nb_machette": _val(data, "Q.100 Petits outils — Machettes (total)"),
+            "nb_atomisateur": _val(data, "Q.100 Petits outils — Atomiseur (total)"),
+            "nb_bascule": _val(data, "Q.100 Petits outils — Bascule (total)"),
+            "nb_tronconneuse": _val(data, "Q.100 Petits outils — Tronconneuse (total)"),
+            "nb_atomobile": _val(data, "Q.101 Transport — Automobile (total)"),
+            "nb_motocyclette": _val(data, "Q.101 Transport — Motocyclette (total)"),
+            "nb_tricycle": _val(data, "Q.101 Transport — Tricycle (total)"),
+            "nb_animaux_trait": _val(data, "Q.101 Transport — Animaux de trait (total)"),
+            "nb_charette": _val(data, "Q.101 Transport — Charrette (total)"),
+            "nb_autre_materiel": _val(data, "Q.101 Transport — Autres materiels (total)"),
+            "exploitant_est_representant": _val(data, "Q.16 Etes-vous l'exploitant ?"),
+            "nom_representant": _val(data, "Q.18 Nom du representant"),
+            "prenom_representant": _val(data, "Q.19 Prenom(s) du representant"),
+            "contact_representant": _val(data, "Q.29 Contact principal du representant"),
+            "compte_mobile": _val(data, "Q.82 Comptes mobile money"),
+            "nb_bicyclette": _val(data, "Q.101 Transport — Bicyclette (total)"),
+        })
+
+    CHAMPS = [k for k in entries[0].keys() if k != "code_expl"] if entries else []
+
+    existants = {
+        e.code_expl: e
+        for e in Exploitant.objects.filter(code_expl__in=[x["code_expl"] for x in entries])
+    }
+
+    a_creer, a_maj = [], []
+    for e in entries:
+        if e["code_expl"] in existants:
+            obj = existants[e["code_expl"]]
+            for c in CHAMPS:
+                setattr(obj, c, e[c])
+            a_maj.append(obj)
+        else:
+            a_creer.append(Exploitant(code_expl=e["code_expl"], **{c: e[c] for c in CHAMPS}))
+
+    if a_creer:
+        Exploitant.objects.bulk_create(a_creer, batch_size=500)
+    if a_maj:
+        Exploitant.objects.bulk_update(a_maj, CHAMPS, batch_size=500)
 
     return {
-        "crees": crees,
-        "mis_a_jour": maj,
-        "ignores": ignores,
+        "crees": len(a_creer),
+        "mis_a_jour": len(a_maj),
         "sans_menage": sans_menage,
         "total_uniques": len(vus),
     }
 
-
-def peupler_parcelles_depuis_matches(
-    lot_sig: ImportLot,
-    lot_excel: ImportExcelLot,
-    *,
-    autoriser_remplacement: bool = True,
-) -> dict:
-    """
-    Peuple parcelle_correcte uniquement pour les lignes matchées
-    entre le lot SIG et le lot Excel.
-    """
+# =====================================================================
+# 5. PARCELLES CORRECTES (batch SQL)
+# =====================================================================
+def peupler_parcelles_depuis_matches(lot_sig, lot_excel, *, autoriser_remplacement=True):
     statuts_ok = ["matche"]
     if autoriser_remplacement:
         statuts_ok.append("a_remplacer")
 
-    matches = (
+    matches = list(
         SynchronisationMatch.objects
-        .filter(
-            lot_sig=lot_sig,
-            lot_excel=lot_excel,
-            statut__in=statuts_ok,
-        )
-        .select_related(
-            "import_parcelle",
-            "staging_parcelle",
-            "staging_exploitant",
-        )
+        .filter(lot_sig=lot_sig, lot_excel=lot_excel, statut__in=statuts_ok)
+        .select_related("import_parcelle", "staging_parcelle", "staging_exploitant")
     )
 
-    exploitants = {
-        e.code_expl: e
-        for e in Exploitant.objects.all()
-        if e.code_expl
-    }
+    exploitants = {e.code_expl: e.id_expl for e in Exploitant.objects.all() if e.code_expl}
     modes = {
-        (m.lib_mode or "").strip().lower(): m
-        for m in ModeFaireValoir.objects.all()
-        if m.lib_mode
+        (m.lib_mode or "").strip().lower(): m.id_mode
+        for m in ModeFaireValoir.objects.all() if m.lib_mode
     }
     enqueteurs = {
-        (e.code_enqt or "").strip(): e
-        for e in Enqueteur.objects.all()
-        if e.code_enqt
+        (e.code_enqt or "").strip(): e.id_enqt
+        for e in Enqueteur.objects.all() if e.code_enqt
     }
 
-    crees, maj, ignores, sans_expl, erreurs_geom = 0, 0, 0, 0, 0
+    prepares = []
+    ignores = sans_expl = erreurs_geom = 0
 
-    with transaction.atomic():
-        for m in matches:
-            p_sig = m.import_parcelle
-            p_ex = m.staging_parcelle
-            if not p_sig or not p_ex:
-                ignores += 1
-                continue
+    for m in matches:
+        p_sig, p_ex = m.import_parcelle, m.staging_parcelle
+        if not p_sig or not p_ex:
+            ignores += 1
+            continue
 
-            data = p_ex.donnees or {}
-            props_sig = p_sig.proprietes or {}
+        data = p_ex.donnees or {}
+        props_sig = p_sig.proprietes or {}
+        code_parc = p_sig.code or m.code_parcelle or _val(props_sig, "code", "code_parc", "name")
+        if not code_parc:
+            ignores += 1
+            continue
 
-            # --- code parcelle (SIG prioritaire) ---
-            code_parc = (
-                p_sig.code
-                or m.code_parcelle
-                or _val(props_sig, "code", "code_parc", "name")
-            )
-            if not code_parc:
-                ignores += 1
-                continue
+        code_expl = m.code_exploitant or _val(data, "Q.119 Numero exploitant", "Code exploitant")
+        id_expl = exploitants.get(code_expl) if code_expl else None
+        if not id_expl:
+            sans_expl += 1
+            continue
 
-            # --- exploitant ---
-            code_expl = (
-                m.code_exploitant
-                or _val(data, "Q.119 Numero exploitant", "Code exploitant", "code_exploitant")
-            )
-            expl = exploitants.get(code_expl) if code_expl else None
-            if not expl:
-                sans_expl += 1
-                continue
+        geojson = p_sig.geojson
+        if not geojson:
+            erreurs_geom += 1
+            continue
 
-            # --- mode de faire-valoir ---
-            lib_mode = _val(data, "Q.125 Mode de faire-valoir", "Mode de faire-valoir")
-            mode = modes.get((lib_mode or "").lower()) if lib_mode else None
+        lib_mode = _val(data, "Q.125 Mode de faire-valoir")
+        id_mode = modes.get((lib_mode or "").lower()) if lib_mode else None
 
-            # --- enquêteur (code enquêteur côté exploitant Excel si dispo) ---
-            enqt_data = (m.staging_exploitant.donnees if m.staging_exploitant else {}) or {}
-            code_enqt = _val(
-                enqt_data,
-                "Q.3 Code de l'enqueteur",
-                "Code de l'enqueteur",
-                "code_enqt",
-            )
-            enqueteur = enqueteurs.get(code_enqt) if code_enqt else None
+        enqt_data = (m.staging_exploitant.donnees if m.staging_exploitant else {}) or {}
+        code_enqt = _val(enqt_data, "Q.3 Code de l'enqueteur", "code_enqt")
+        id_enqt = enqueteurs.get(code_enqt) if code_enqt else None
 
-            # --- géométrie SIG ---
-            geojson = p_sig.geojson
-            if not geojson:
-                erreurs_geom += 1
-                continue
+        sup_tracee = (
+            _val(data, "Superficie calculee depuis tracee (ha)", "superficie_calculee")
+            or (str(p_sig.superficie_ha) if p_sig.superficie_ha is not None else None)
+        )
+        if sup_tracee:
+            sup_tracee = str(sup_tracee).replace(".", ",")
 
-            # superficie tracée : Excel sinon SIG
-            sup_tracee = (
-                _val(data, "Superficie calculee depuis tracee (ha)", "superficie_calculee")
-                or (str(p_sig.superficie_ha) if p_sig.superficie_ha is not None else None)
-            )
-            if sup_tracee:
-                sup_tracee = str(sup_tracee).replace(".", ",")  # comme ton format historique
+        prepares.append({
+            "match": m,
+            "code_parc": code_parc,
+            "geojson": geojson,
+            "annee": _parse_int(_val(data, "Q.121 Annee de mise en place")),
+            "sup_tracee": sup_tracee,
+            "id_expl": id_expl,
+            "id_mode": id_mode,
+            "id_enqt": id_enqt,
+            "surface_utilise": _val(data, "Q.123 Superficie en production (ha)"),
+            "superficie_en_production": _val(data, "Q.123 Superficie en production (ha)"),
+            "superficie_non_en_production": _val(data, "Q.124 Superficie non en production (ha)"),
+            "nb_entretiens_par_campagne": _val(data, "Q.128 Nb entretiens par campagne"),
+            "provenance_materiel_vegetal": _val(data, "Q.129 Provenance du materiel vegetal"),
+            "certification": _val(data, "Q.130 Certification"),
+            "access_service_conseil": _val(data, "Q.131 Acces a des services conseil"),
+            "service_conseil_utilise": _val(data, "Q.132 Services conseil utilises"),
+            "rehabilitation_effectue": _val(data, "Q.133 Rehabilitation effectuee"),
+            "superficie_rehabilite": _val(data, "Q.134 Superficie rehabilitee (ha)"),
+            "utilisation_engrais": _val(data, "Q.135 Utilisation d'engrais"),
+            "traitement_phytosanitaire": _val(data, "Q.136 Traitements phytosanitaires"),
+            "prix_engrais": _val(data, "Q.137 Engrais (FCFA)"),
+            "prix_entretien_parcelle": _val(data, "Q.137 Entretien (FCFA)"),
+            "prix_persticide": _val(data, "Q.137 Pesticides (FCFA)"),
+            "prix_materiel_agricole": _val(data, "Q.137 Materiel agricole (FCFA)"),
+            "anarcade_culture_principal": _val(data, "Q.140 Anacarde est la culture principale"),
+            "culture_associe": _val(data, "Q.139 Cultures associees"),
+            "nb_frequence_contractuel": _val(data, "Q.141 Contractuelle — frequence"),
+            "effectif_contractuel": _val(data, "Q.141 Contractuelle — effectif"),
+            "effectif_permanent": _val(data, "Q.141 Permanente — effectif"),
+            "salaire_main_oeuvre_permanent": _val(data, "Q.142 Salaire main d'oeuvre permanente (FCFA)"),
+            "parcelle_zone_interdite": _val(data, "Parcelle dans une zone interdite"),
+            "uuid_parcelle": m.uuid or p_sig.uuid_parcelle,
+        })
 
-            annee = _parse_int(_val(data, "Q.121 Annee de mise en place"))
+    if not prepares:
+        return {
+            "crees": 0, "mis_a_jour": 0, "ignores": ignores,
+            "sans_exploitant": sans_expl, "erreurs_geometrie": erreurs_geom,
+        }
 
-            defaults = {
-                "annee_mise_place": annee,
-                "superficie_tracee": sup_tracee,
-                "id_expl": expl,
-                "id_mode": mode,
-                "id_enqt": enqueteur,
-                "surface_utilise": _val(data, "Q.123 Superficie en production (ha)"),
-                "superficie_en_production": _val(data, "Q.123 Superficie en production (ha)"),
-                "superficie_non_en_production": _val(
-                    data, "Q.124 Superficie non en production (ha)"
-                ),
-                "nb_entretiens_par_campagne": _val(
-                    data, "Q.128 Nb entretiens par campagne"
-                ),
-                "provenance_materiel_vegetal": _val(
-                    data, "Q.129 Provenance du materiel vegetal"
-                ),
-                "certification": _val(data, "Q.130 Certification"),
-                "access_service_conseil": _val(
-                    data, "Q.131 Acces a des services conseil"
-                ),
-                "service_conseil_utilise": _val(
-                    data, "Q.132 Services conseil utilises"
-                ),
-                "rehabilitation_effectue": _val(
-                    data, "Q.133 Rehabilitation effectuee"
-                ),
-                "superficie_rehabilite": _val(
-                    data, "Q.134 Superficie rehabilitee (ha)"
-                ),
-                "utilisation_engrais": _val(data, "Q.135 Utilisation d'engrais"),
-                "traitement_phytosanitaire": _val(
-                    data, "Q.136 Traitements phytosanitaires"
-                ),
-                "prix_engrais": _val(data, "Q.137 Engrais (FCFA)"),
-                "prix_entretien_parcelle": _val(data, "Q.137 Entretien (FCFA)"),
-                "prix_persticide": _val(data, "Q.137 Pesticides (FCFA)"),
-                "prix_materiel_agricole": _val(
-                    data, "Q.137 Materiel agricole (FCFA)"
-                ),
-                "anarcade_culture_principal": _val(
-                    data, "Q.140 Anacarde est la culture principale"
-                ),
-                "culture_associe": _val(data, "Q.139 Cultures associees"),
-                "nb_frequence_contractuel": _val(
-                    data, "Q.141 Contractuelle — frequence"
-                ),
-                "effectif_contractuel": _val(
-                    data, "Q.141 Contractuelle — effectif"
-                ),
-                "effectif_permanent": _val(
-                    data, "Q.141 Permanente — effectif"
-                ),
-                "salaire_main_oeuvre_permanent": _val(
-                    data, "Q.142 Salaire main d'oeuvre permanente (FCFA)"
-                ),
-                "parcelle_zone_interdite": _val(
-                    data, "Parcelle dans une zone interdite"
-                ),
-                "uuid_parcelle": m.uuid or p_sig.uuid_parcelle,
-            }
+    codes = [p["code_parc"] for p in prepares]
+    existants = dict(
+        ParcelleCorrecte.objects.filter(code_parc__in=codes)
+        .values_list("code_parc", "id_parc")
+    )
 
-            # Géométrie via PostGIS (comme ton import_publier actuel)
-            with connection.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT id_parc FROM parcelle_correcte
-                    WHERE code_parc = %s
-                    FOR UPDATE
-                    """,
-                    [code_parc],
+    rows_insert, rows_update = [], []
+    match_updates = []  # (id_parc, id_expl, match_id)
+
+    for p in prepares:
+        vals = (
+            p["annee"], p["geojson"], p["sup_tracee"],
+            p["id_expl"], p["id_mode"], p["id_enqt"],
+            p["surface_utilise"], p["superficie_en_production"], p["superficie_non_en_production"],
+            p["nb_entretiens_par_campagne"], p["provenance_materiel_vegetal"], p["certification"],
+            p["access_service_conseil"], p["service_conseil_utilise"],
+            p["rehabilitation_effectue"], p["superficie_rehabilite"],
+            p["utilisation_engrais"], p["traitement_phytosanitaire"],
+            p["prix_engrais"], p["prix_entretien_parcelle"], p["prix_persticide"], p["prix_materiel_agricole"],
+            p["anarcade_culture_principal"], p["culture_associe"],
+            p["nb_frequence_contractuel"], p["effectif_contractuel"], p["effectif_permanent"],
+            p["salaire_main_oeuvre_permanent"], p["parcelle_zone_interdite"], p["uuid_parcelle"],
+        )
+        if p["code_parc"] in existants:
+            id_parc = existants[p["code_parc"]]
+            rows_update.append(vals + (id_parc,))
+            match_updates.append((id_parc, p["id_expl"], p["match"].id))
+        else:
+            rows_insert.append((p["code_parc"],) + vals)
+            match_updates.append((None, p["id_expl"], p["match"].id, p["code_parc"]))
+
+    with connection.cursor() as cur:
+        if rows_insert:
+            cur.executemany(
+                """
+                INSERT INTO parcelle_correcte (
+                    code_parc, annee_mise_place, geom_parc, superficie_tracee,
+                    id_expl, id_mode, id_enqt,
+                    surface_utilise, superficie_en_production, superficie_non_en_production,
+                    nb_entretiens_par_campagne, provenance_materiel_vegetal, certification,
+                    access_service_conseil, service_conseil_utilise,
+                    rehabilitation_effectue, superficie_rehabilite,
+                    utilisation_engrais, traitement_phytosanitaire,
+                    prix_engrais, prix_entretien_parcelle, prix_persticide, prix_materiel_agricole,
+                    anarcade_culture_principal, culture_associe,
+                    nb_frequence_contractuel, effectif_contractuel, effectif_permanent,
+                    salaire_main_oeuvre_permanent, parcelle_zone_interdite, uuid_parcelle
+                ) VALUES (
+                    %s, %s, ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326), %s,
+                    %s, %s, %s,
+                    %s, %s, %s,
+                    %s, %s, %s,
+                    %s, %s,
+                    %s, %s,
+                    %s, %s,
+                    %s, %s, %s, %s,
+                    %s, %s,
+                    %s, %s, %s,
+                    %s, %s, %s
                 )
-                row = cur.fetchone()
+                """,
+                rows_insert,
+            )
 
-                if row is None:
-                    cur.execute(
-                        """
-                        INSERT INTO parcelle_correcte (
-                            code_parc, annee_mise_place, geom_parc, superficie_tracee,
-                            id_expl, id_mode, id_enqt,
-                            surface_utilise, superficie_en_production, superficie_non_en_production,
-                            nb_entretiens_par_campagne, provenance_materiel_vegetal, certification,
-                            access_service_conseil, service_conseil_utilise,
-                            rehabilitation_effectue, superficie_rehabilite,
-                            utilisation_engrais, traitement_phytosanitaire,
-                            prix_engrais, prix_entretien_parcelle, prix_persticide, prix_materiel_agricole,
-                            anarcade_culture_principal, culture_associe,
-                            nb_frequence_contractuel, effectif_contractuel, effectif_permanent,
-                            salaire_main_oeuvre_permanent, parcelle_zone_interdite, uuid_parcelle
-                        ) VALUES (
-                            %s, %s, ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326), %s,
-                            %s, %s, %s,
-                            %s, %s, %s,
-                            %s, %s, %s,
-                            %s, %s,
-                            %s, %s,
-                            %s, %s,
-                            %s, %s, %s, %s,
-                            %s, %s,
-                            %s, %s, %s,
-                            %s, %s, %s
-                        )
-                        RETURNING id_parc
-                        """,
-                        [
-                            code_parc,
-                            defaults["annee_mise_place"],
-                            geojson,
-                            defaults["superficie_tracee"],
-                            expl.id_expl,
-                            mode.id_mode if mode else None,
-                            enqueteur.id_enqt if enqueteur else None,
-                            defaults["surface_utilise"],
-                            defaults["superficie_en_production"],
-                            defaults["superficie_non_en_production"],
-                            defaults["nb_entretiens_par_campagne"],
-                            defaults["provenance_materiel_vegetal"],
-                            defaults["certification"],
-                            defaults["access_service_conseil"],
-                            defaults["service_conseil_utilise"],
-                            defaults["rehabilitation_effectue"],
-                            defaults["superficie_rehabilite"],
-                            defaults["utilisation_engrais"],
-                            defaults["traitement_phytosanitaire"],
-                            defaults["prix_engrais"],
-                            defaults["prix_entretien_parcelle"],
-                            defaults["prix_persticide"],
-                            defaults["prix_materiel_agricole"],
-                            defaults["anarcade_culture_principal"],
-                            defaults["culture_associe"],
-                            defaults["nb_frequence_contractuel"],
-                            defaults["effectif_contractuel"],
-                            defaults["effectif_permanent"],
-                            defaults["salaire_main_oeuvre_permanent"],
-                            defaults["parcelle_zone_interdite"],
-                            defaults["uuid_parcelle"],
-                        ],
-                    )
-                    id_parc = cur.fetchone()[0]
-                    crees += 1
-                else:
-                    id_parc = row[0]
-                    cur.execute(
-                        """
-                        UPDATE parcelle_correcte SET
-                            annee_mise_place = %s,
-                            geom_parc = ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326),
-                            superficie_tracee = %s,
-                            id_expl = %s,
-                            id_mode = %s,
-                            id_enqt = %s,
-                            surface_utilise = %s,
-                            superficie_en_production = %s,
-                            superficie_non_en_production = %s,
-                            nb_entretiens_par_campagne = %s,
-                            provenance_materiel_vegetal = %s,
-                            certification = %s,
-                            access_service_conseil = %s,
-                            service_conseil_utilise = %s,
-                            rehabilitation_effectue = %s,
-                            superficie_rehabilite = %s,
-                            utilisation_engrais = %s,
-                            traitement_phytosanitaire = %s,
-                            prix_engrais = %s,
-                            prix_entretien_parcelle = %s,
-                            prix_persticide = %s,
-                            prix_materiel_agricole = %s,
-                            anarcade_culture_principal = %s,
-                            culture_associe = %s,
-                            nb_frequence_contractuel = %s,
-                            effectif_contractuel = %s,
-                            effectif_permanent = %s,
-                            salaire_main_oeuvre_permanent = %s,
-                            parcelle_zone_interdite = %s,
-                            uuid_parcelle = %s
-                        WHERE id_parc = %s
-                        """,
-                        [
-                            defaults["annee_mise_place"],
-                            geojson,
-                            defaults["superficie_tracee"],
-                            expl.id_expl,
-                            mode.id_mode if mode else None,
-                            enqueteur.id_enqt if enqueteur else None,
-                            defaults["surface_utilise"],
-                            defaults["superficie_en_production"],
-                            defaults["superficie_non_en_production"],
-                            defaults["nb_entretiens_par_campagne"],
-                            defaults["provenance_materiel_vegetal"],
-                            defaults["certification"],
-                            defaults["access_service_conseil"],
-                            defaults["service_conseil_utilise"],
-                            defaults["rehabilitation_effectue"],
-                            defaults["superficie_rehabilite"],
-                            defaults["utilisation_engrais"],
-                            defaults["traitement_phytosanitaire"],
-                            defaults["prix_engrais"],
-                            defaults["prix_entretien_parcelle"],
-                            defaults["prix_persticide"],
-                            defaults["prix_materiel_agricole"],
-                            defaults["anarcade_culture_principal"],
-                            defaults["culture_associe"],
-                            defaults["nb_frequence_contractuel"],
-                            defaults["effectif_contractuel"],
-                            defaults["effectif_permanent"],
-                            defaults["salaire_main_oeuvre_permanent"],
-                            defaults["parcelle_zone_interdite"],
-                            defaults["uuid_parcelle"],
-                            id_parc,
-                        ],
-                    )
-                    maj += 1
+        if rows_update:
+            cur.executemany(
+                """
+                UPDATE parcelle_correcte SET
+                    annee_mise_place=%s,
+                    geom_parc=ST_SetSRID(ST_GeomFromGeoJSON(%s), 4326),
+                    superficie_tracee=%s,
+                    id_expl=%s, id_mode=%s, id_enqt=%s,
+                    surface_utilise=%s, superficie_en_production=%s, superficie_non_en_production=%s,
+                    nb_entretiens_par_campagne=%s, provenance_materiel_vegetal=%s, certification=%s,
+                    access_service_conseil=%s, service_conseil_utilise=%s,
+                    rehabilitation_effectue=%s, superficie_rehabilite=%s,
+                    utilisation_engrais=%s, traitement_phytosanitaire=%s,
+                    prix_engrais=%s, prix_entretien_parcelle=%s, prix_persticide=%s, prix_materiel_agricole=%s,
+                    anarcade_culture_principal=%s, culture_associe=%s,
+                    nb_frequence_contractuel=%s, effectif_contractuel=%s, effectif_permanent=%s,
+                    salaire_main_oeuvre_permanent=%s, parcelle_zone_interdite=%s, uuid_parcelle=%s
+                WHERE id_parc=%s
+                """,
+                rows_update,
+            )
 
-            # Retour d’info sur le match
-            m.id_parc_publie = id_parc
-            m.id_expl_publie = expl.id_expl
-            m.statut = "publie"
-            m.save(update_fields=["id_parc_publie", "id_expl_publie", "statut"])
+    # Recharger les id_parc créés pour mettre à jour les matches
+    codes_inserts = [r[0] for r in rows_insert]
+    nouveaux = dict(
+        ParcelleCorrecte.objects.filter(code_parc__in=codes_inserts)
+        .values_list("code_parc", "id_parc")
+    ) if codes_inserts else {}
+
+    matches_a_maj = []
+    for item in match_updates:
+        if item[0] is not None:
+            id_parc, id_expl, match_id = item
+        else:
+            _, id_expl, match_id, code_parc = item
+            id_parc = nouveaux.get(code_parc)
+        if not id_parc:
+            continue
+        matches_a_maj.append(
+            SynchronisationMatch(
+                id=match_id,
+                id_parc_publie=id_parc,
+                id_expl_publie=id_expl,
+                statut="publie",
+            )
+        )
+
+    if matches_a_maj:
+        SynchronisationMatch.objects.bulk_update(
+            matches_a_maj,
+            ["id_parc_publie", "id_expl_publie", "statut"],
+            batch_size=500,
+        )
 
     return {
-        "crees": crees,
-        "mis_a_jour": maj,
+        "crees": len(rows_insert),
+        "mis_a_jour": len(rows_update),
         "ignores": ignores,
         "sans_exploitant": sans_expl,
         "erreurs_geometrie": erreurs_geom,
     }
 
-def peupler_denombrements_depuis_excel(lot_excel: ImportExcelLot) -> dict:
-    """
-    Équivalent du INSERT denombrement (DISTINCT ON UUID).
-    """
+# =====================================================================
+# 2. DÉNOMBREMENTS
+# =====================================================================
+def peupler_denombrements_depuis_excel(lot_excel):
     lignes = list(StagingDenombrementExcel.objects.filter(lot=lot_excel))
 
-    menages = {m.code_men: m for m in Menage.objects.all() if m.code_men}
+    menages = {m.code_men: m.id_men for m in Menage.objects.all() if m.code_men}
     quartiers = {
-        (q.lib_quar or "").strip().lower(): q
+        (q.lib_quar or "").strip().lower(): q.id_quar
         for q in Quartier.objects.all() if q.lib_quar
     }
     milieux = {
-        (m.lib_mil or "").strip().lower(): m
+        (m.lib_mil or "").strip().lower(): m.id_milieu
         for m in MilieuResidence.objects.all() if m.lib_mil
     }
 
-    crees, maj, ignores = 0, 0, 0
-    vus = set()
+    entries, vus = [], set()
+    for row in lignes:
+        data = row.donnees or {}
+        uuid = row.uuid or _val(data, "UUID", "uuid")
+        if not uuid or uuid in vus:
+            continue
+        vus.add(uuid)
 
-    with transaction.atomic():
-        for row in lignes:
-            data = row.donnees or {}
-            uuid = row.uuid or _val(data, "UUID", "uuid")
-            if not uuid or uuid in vus:
-                ignores += 1
-                continue
-            vus.add(uuid)
+        code_men = row.code_menage or _val(data, "Q.15 Numero du menage", "Code menage")
+        lib_quar = _val(data, "Q.13 Quartier/Campement")
+        lib_mil = _val(data, "Q.14 Milieu de residence")
 
-            code_men = (
-                row.code_menage
-                or _val(data, "Q.15 Numero du menage", "Code menage", "code_menage")
-            )
-            menage = menages.get(code_men) if code_men else None
+        entries.append({
+            "uuid": uuid,
+            "num_questionnaire": row.num_questionnaire or _val(data, "Q.2 Numero du questionnaire"),
+            "id_men_id": menages.get(code_men) if code_men else None,
+            "id_quar_id": quartiers.get((lib_quar or "").lower()) if lib_quar else None,
+            "id_milieu_residence_id": milieux.get((lib_mil or "").lower()) if lib_mil else None,
+            "coordonnee_gps": _val(data, "Q.4 Coordonnees GPS"),
+            "nom_chef_menage": _val(data, "Q.17 Nom du chef de menage"),
+            "prenom_chef_menage": _val(data, "Q.18 Prenom du chef de menage"),
+            "contact_chef_menage": _val(data, "Q.19 Contact du chef de menage"),
+            "a_exploitant": _val(data, "Q.16 Y a-t-il des exploitants d'anacarde dans le menage ?",
+                                 "Q.22 Y a-t-il un representant de l'exploitant ?"),
+            "nb_exploitant": _val(data, "Q.20 Nombre d'exploitants d'anacarde"),
+            "date_enqt": _val(data, "Q.1 Date de l'enquete"),
+            "nom_prenom_enqt": _val(data, "Q.3 Nom et Prenom(s) de l'Enqueteur"),
+            "contact_enqt": _val(data, "Q.5 Contact de l'enqueteur"),
+            "statut": _val(data, "Statut"),
+            "source": _val(data, "Source"),
+            "date_creation": _val(data, "Cree le"),
+            "secteur_administratif": _val(data, "Q.10 Secteur administratif"),
+            "code_men": code_men,
+        })
 
-            lib_quar = _val(data, "Q.13 Quartier/Campement", "Quartier/Campement")
-            quartier = quartiers.get((lib_quar or "").lower()) if lib_quar else None
+    CHAMPS = [
+        "num_questionnaire", "id_men_id", "id_quar_id", "id_milieu_residence_id",
+        "coordonnee_gps", "nom_chef_menage", "prenom_chef_menage", "contact_chef_menage",
+        "a_exploitant", "nb_exploitant", "date_enqt", "nom_prenom_enqt", "contact_enqt",
+        "statut", "source", "date_creation", "secteur_administratif", "code_men",
+    ]
 
-            lib_mil = _val(data, "Q.14 Milieu de residence", "Milieu de residence")
-            milieu = milieux.get((lib_mil or "").lower()) if lib_mil else None
+    existants = {
+        d.uuid: d
+        for d in Denombrement.objects.filter(uuid__in=[e["uuid"] for e in entries])
+    }
 
-            defaults = {
-                "num_questionnaire": _val(
-                    data, "Q.2 Numero du questionnaire", "Numero du questionnaire"
-                ) or row.num_questionnaire,
-                "id_men": menage,
-                "id_quar": quartier,
-                "id_milieu_residence": milieu,
-                "coordonnee_gps": _val(data, "Q.4 Coordonnees GPS"),
-                "nom_chef_menage": _val(data, "Q.17 Nom du chef de menage"),
-                "prenom_chef_menage": _val(data, "Q.18 Prenom du chef de menage"),
-                "contact_chef_menage": _val(data, "Q.19 Contact du chef de menage"),
-                "a_exploitant": _val(
-                    data,
-                    "Q.16 Y a-t-il des exploitants d'anacarde dans le menage ?",
-                    "Q.22 Y a-t-il un representant de l'exploitant ?",
-                ),
-                "nb_exploitant": _val(data, "Q.20 Nombre d'exploitants d'anacarde"),
-                "date_enqt": _val(data, "Q.1 Date de l'enquete"),
-                "nom_prenom_enqt": _val(data, "Q.3 Nom et Prenom(s) de l'Enqueteur"),
-                "contact_enqt": _val(data, "Q.5 Contact de l'enqueteur"),
-                "statut": _val(data, "Statut"),
-                "source": _val(data, "Source"),
-                "date_creation": _val(data, "Cree le"),
-                "secteur_administratif": _val(data, "Q.10 Secteur administratif"),
-                "code_men": code_men or (menage.code_men if menage else None),
-            }
+    a_creer, a_maj = [], []
+    for e in entries:
+        if e["uuid"] in existants:
+            obj = existants[e["uuid"]]
+            for c in CHAMPS:
+                setattr(obj, c, e[c])
+            a_maj.append(obj)
+        else:
+            a_creer.append(Denombrement(uuid=e["uuid"], **{c: e[c] for c in CHAMPS}))
 
-            _, created = Denombrement.objects.update_or_create(
-                uuid=uuid,
-                defaults=defaults,
-            )
-            if created:
-                crees += 1
-            else:
-                maj += 1
+    if a_creer:
+        Denombrement.objects.bulk_create(a_creer, batch_size=500)
+    if a_maj:
+        Denombrement.objects.bulk_update(a_maj, CHAMPS, batch_size=500)
 
-    return {"crees": crees, "mis_a_jour": maj, "ignores": ignores}
+    return {"crees": len(a_creer), "mis_a_jour": len(a_maj), "ignores": len(lignes) - len(entries)}
 
-def peupler_pieces_justificatives_depuis_excel(lot_excel: ImportExcelLot) -> dict:
-    """
-    DISTINCT ON (Code exploitant) → piece_justificatif.
-    """
+
+# =====================================================================
+# 4. PIÈCES JUSTIFICATIVES
+# =====================================================================
+def peupler_pieces_justificatives_depuis_excel(lot_excel):
     lignes = list(StagingExploitantExcel.objects.filter(lot=lot_excel))
-    exploitants = {e.code_expl: e for e in Exploitant.objects.all() if e.code_expl}
+    exploitants = {e.code_expl: e.id_expl for e in Exploitant.objects.all() if e.code_expl}
 
-    crees, maj, ignores = 0, 0, 0
-    vus = set()
+    entries, vus = [], set()
+    for row in lignes:
+        data = row.donnees or {}
+        code_expl = row.code_exploitant or _val(data, "Code exploitant")
+        if not code_expl or code_expl in vus:
+            continue
+        vus.add(code_expl)
 
-    with transaction.atomic():
-        for row in lignes:
-            data = row.donnees or {}
-            code_expl = (
-                row.code_exploitant
-                or _val(data, "Code exploitant", "code_exploitant")
-            )
-            if not code_expl or code_expl in vus:
-                ignores += 1
-                continue
-            vus.add(code_expl)
+        id_expl = exploitants.get(code_expl)
+        if not id_expl:
+            continue
 
-            expl = exploitants.get(code_expl)
-            if not expl:
-                ignores += 1
-                continue
+        type_piece = _val(data, "Q.45 Justificatif d'identite")
+        numero_piece = _val(data, "Q.46 Numero du justificatif")
+        nb_pieces = _parse_int(_val(data, "Q.49 Nb photo(s) du justificatif"))
+        if not type_piece and not numero_piece and nb_pieces is None:
+            continue
 
-            type_piece = _val(data, "Q.45 Justificatif d'identite")
-            numero_piece = _val(data, "Q.46 Numero du justificatif")
-            if not type_piece and not numero_piece:
-                ignores += 1
-                continue
+        entries.append({
+            "id_expl_id": id_expl,
+            "code_expl": code_expl,
+            "type_piece": type_piece,
+            "numero_piece": numero_piece,
+            "nb_pieces": nb_pieces,
+        })
 
-            obj, created = PieceJustificatif.objects.update_or_create(
-                id_expl=expl,
-                code_expl=code_expl,
-                defaults={
-                    "type_piece": type_piece,
-                    "numero_piece": numero_piece,
-                },
-            )
-            # Si pas de contrainte unique (id_expl, code_expl), utilise plutôt create simple
-            if created:
-                crees += 1
-            else:
-                maj += 1
+    if not entries:
+        return {"crees": 0, "mis_a_jour": 0, "ignores": 0}
 
-    return {"crees": crees, "mis_a_jour": maj, "ignores": ignores}
+    # Remplacement simple par code_expl (évite les doublons)
+    codes = [e["code_expl"] for e in entries]
+    existants = {
+        p.code_expl: p
+        for p in PieceJustificatif.objects.filter(code_expl__in=codes)
+    }
 
-def peupler_parcelles_info_depuis_correctes(lot_sig, lot_excel) -> dict:
-    """
-    Recopie dans parcelle_info les parcelles_correcte issues des matches publiés.
-    """
+    a_creer, a_maj = [], []
+    champs_maj = ["id_expl_id", "type_piece", "numero_piece", "nb_pieces"]
+
+    for e in entries:
+        if e["code_expl"] in existants:
+            obj = existants[e["code_expl"]]
+            obj.id_expl_id = e["id_expl_id"]
+            obj.type_piece = e["type_piece"]
+            obj.numero_piece = e["numero_piece"]
+            obj.nb_pieces = e["nb_pieces"]
+            # ne pas écraser chemin_photo ni date_enregistrement
+            a_maj.append(obj)
+        else:
+            a_creer.append(PieceJustificatif(
+                id_expl_id=e["id_expl_id"],
+                code_expl=e["code_expl"],
+                type_piece=e["type_piece"],
+                numero_piece=e["numero_piece"],
+                nb_pieces=e["nb_pieces"],
+                chemin_photo=None,
+            ))
+
+    if a_creer:
+        PieceJustificatif.objects.bulk_create(a_creer, batch_size=500)
+    if a_maj:
+        PieceJustificatif.objects.bulk_update(a_maj, champs_maj, batch_size=500)
+
+    return {"crees": len(a_creer), "mis_a_jour": len(a_maj)}
+
+
+# =====================================================================
+# 6. PARCELLE_INFO
+# =====================================================================
+def peupler_parcelles_info_depuis_correctes(lot_sig, lot_excel):
     ids_parc = list(
         SynchronisationMatch.objects.filter(
             lot_sig=lot_sig,
@@ -5343,145 +5473,325 @@ def peupler_parcelles_info_depuis_correctes(lot_sig, lot_excel) -> dict:
             id_parc_publie__isnull=False,
         ).values_list("id_parc_publie", flat=True)
     )
+    if not ids_parc:
+        return {"crees": 0, "mis_a_jour": 0}
 
-    crees, maj = 0, 0
-    with transaction.atomic():
-        for pc in ParcelleCorrecte.objects.filter(id_parc__in=ids_parc):
-            defaults = {
-                "annee_mise_place": pc.annee_mise_place,
-                "superficie_tracee": pc.superficie_tracee,
-                "id_expl": pc.id_expl,
-                "id_mode": pc.id_mode,
-                "id_enqt": pc.id_enqt,
-                "surface_utilise": pc.surface_utilise,
-                "superficie_mise_en_jachere": getattr(pc, "surface_mis_en_jachere", None),
-                "superficie_en_production": pc.superficie_en_production,
-                "superficie_non_en_production": pc.superficie_non_en_production,
-                "nb_entretiens_par_campagne": pc.nb_entretiens_par_campagne,
-                "provenance_materiel_vegetal": pc.provenance_materiel_vegetal,
-                "certification": pc.certification,
-                "access_service_conseil": pc.access_service_conseil,
-                "service_conseil_utilise": pc.service_conseil_utilise,
-                "rehabilitation_effectue": pc.rehabilitation_effectue,
-                "superficie_rehabilite": pc.superficie_rehabilite,
-                "utilisation_engrais": pc.utilisation_engrais,
-                "traitement_phytosanitaire": pc.traitement_phytosanitaire,
-                "prix_engrais": pc.prix_engrais,
-                "prix_entretien_parcelle": pc.prix_entretien_parcelle,
-                "prix_persticide": pc.prix_persticide,
-                "prix_materiel_agricole": pc.prix_materiel_agricole,
-                "anarcade_culture_principal": pc.anarcade_culture_principal,
-                "culture_associe": pc.culture_associe,
-                "nb_frequence_contractuel": pc.nb_frequence_contractuel,
-                "effectif_contractuel": pc.effectif_contractuel,
-                "effectif_permanent": pc.effectif_permanent,
-                "salaire_main_oeuvre_permanent": pc.salaire_main_oeuvre_permanent,
-                "parcelle_zone_interdite": pc.parcelle_zone_interdite,
-                "frequence_permanent": getattr(pc, "uuid_parcelle", None),
-            }
-            _, created = ParcelleInfo.objects.update_or_create(
-                code_parcel=pc.code_parc,
-                defaults=defaults,
-            )
-            if created:
-                crees += 1
-            else:
-                maj += 1
+    parcelles = list(ParcelleCorrecte.objects.filter(id_parc__in=ids_parc))
+    existants = {
+        pi.code_parcel: pi
+        for pi in ParcelleInfo.objects.filter(
+            code_parcel__in=[p.code_parc for p in parcelles]
+        )
+    }
 
-    return {"crees": crees, "mis_a_jour": maj}
+    CHAMPS = [
+        "annee_mise_place", "superficie_tracee", "id_expl_id", "id_mode_id", "id_enqt_id",
+        "surface_utilise", "superficie_mise_en_jachere", "superficie_en_production",
+        "superficie_non_en_production", "nb_entretiens_par_campagne",
+        "provenance_materiel_vegetal", "certification", "access_service_conseil",
+        "service_conseil_utilise", "rehabilitation_effectue", "superficie_rehabilite",
+        "utilisation_engrais", "traitement_phytosanitaire",
+        "prix_engrais", "prix_entretien_parcelle", "prix_persticide", "prix_materiel_agricole",
+        "anarcade_culture_principal", "culture_associe",
+        "nb_frequence_contractuel", "effectif_contractuel", "effectif_permanent",
+        "salaire_main_oeuvre_permanent", "parcelle_zone_interdite", "frequence_permanent",
+    ]
 
-def peupler_enquetes_depuis_excel(lot_excel: ImportExcelLot) -> dict:
-    """
-    Crée les enquêtes à partir dénombrement + exploitant + enquêteur.
-    """
+    a_creer, a_maj = [], []
+    for pc in parcelles:
+        data = {
+            "annee_mise_place": pc.annee_mise_place,
+            "superficie_tracee": pc.superficie_tracee,
+            "id_expl_id": pc.id_expl_id,
+            "id_mode_id": pc.id_mode_id,
+            "id_enqt_id": pc.id_enqt_id,
+            "surface_utilise": pc.surface_utilise,
+            "superficie_mise_en_jachere": getattr(pc, "surface_mis_en_jachere", None),
+            "superficie_en_production": pc.superficie_en_production,
+            "superficie_non_en_production": pc.superficie_non_en_production,
+            "nb_entretiens_par_campagne": pc.nb_entretiens_par_campagne,
+            "provenance_materiel_vegetal": pc.provenance_materiel_vegetal,
+            "certification": pc.certification,
+            "access_service_conseil": pc.access_service_conseil,
+            "service_conseil_utilise": pc.service_conseil_utilise,
+            "rehabilitation_effectue": pc.rehabilitation_effectue,
+            "superficie_rehabilite": pc.superficie_rehabilite,
+            "utilisation_engrais": pc.utilisation_engrais,
+            "traitement_phytosanitaire": pc.traitement_phytosanitaire,
+            "prix_engrais": pc.prix_engrais,
+            "prix_entretien_parcelle": pc.prix_entretien_parcelle,
+            "prix_persticide": pc.prix_persticide,
+            "prix_materiel_agricole": pc.prix_materiel_agricole,
+            "anarcade_culture_principal": pc.anarcade_culture_principal,
+            "culture_associe": pc.culture_associe,
+            "nb_frequence_contractuel": pc.nb_frequence_contractuel,
+            "effectif_contractuel": pc.effectif_contractuel,
+            "effectif_permanent": pc.effectif_permanent,
+            "salaire_main_oeuvre_permanent": pc.salaire_main_oeuvre_permanent,
+            "parcelle_zone_interdite": pc.parcelle_zone_interdite,
+            "frequence_permanent": getattr(pc, "uuid_parcelle", None),
+        }
+        if pc.code_parc in existants:
+            obj = existants[pc.code_parc]
+            for c in CHAMPS:
+                setattr(obj, c, data[c])
+            a_maj.append(obj)
+        else:
+            a_creer.append(ParcelleInfo(code_parcel=pc.code_parc, **data))
+
+    if a_creer:
+        ParcelleInfo.objects.bulk_create(a_creer, batch_size=500)
+    if a_maj:
+        ParcelleInfo.objects.bulk_update(a_maj, CHAMPS, batch_size=500)
+
+    return {"crees": len(a_creer), "mis_a_jour": len(a_maj)}
+
+
+# =====================================================================
+# 7. ENQUÊTES
+# =====================================================================
+def peupler_enquetes_depuis_excel(lot_excel):
     staging_expl = list(StagingExploitantExcel.objects.filter(lot=lot_excel))
 
-    denombrements = {
-        (d.num_questionnaire or "").strip(): d
-        for d in Denombrement.objects.exclude(num_questionnaire__isnull=True)
-        if d.num_questionnaire
-    }
-    exploitants = {e.code_expl: e for e in Exploitant.objects.all() if e.code_expl}
+    exploitants = {e.code_expl: e.id_expl for e in Exploitant.objects.all() if e.code_expl}
     enqueteurs = {
-        (e.code_enqt or "").strip(): e
+        (e.code_enqt or "").strip(): e.id_enqt
         for e in Enqueteur.objects.all() if e.code_enqt
     }
 
-    crees, ignores = 0, 0
+    # Dernier dénombrement par code_men
+    denoms = {}
+    for d in Denombrement.objects.exclude(code_men__isnull=True).order_by("id_denomb"):
+        denoms[d.code_men] = d
+
+    existants_quest = set(
+        Enquete.objects.exclude(num_questionnaire__isnull=True)
+        .values_list("num_questionnaire", flat=True)
+    )
+
+    a_creer, vus = [], set()
+    ignores = 0
+
+    for row in staging_expl:
+        data = row.donnees or {}
+        code_expl = row.code_exploitant or _val(data, "Code exploitant", "Q.15 Numero exploitant")
+        code_enqt = _val(data, "Q.3 Code de l'enqueteur", "code_enqt")
+        if not code_expl or not code_enqt:
+            ignores += 1
+            continue
+
+        id_expl = exploitants.get(code_expl)
+        id_enqt = enqueteurs.get(code_enqt.strip())
+        if not id_expl or not id_enqt:
+            ignores += 1
+            continue
+
+        code_men = row.code_menage or _val(data, "Q.14 Numero du menage", "Code menage")
+        den = denoms.get(code_men) if code_men else None
+        num_quest = den.num_questionnaire if den else None
+        date_enq = _parse_date(den.date_enqt) if den else None
+
+        key = (id_expl, id_enqt, num_quest or "")
+        if key in vus:
+            ignores += 1
+            continue
+        vus.add(key)
+
+        if num_quest and num_quest in existants_quest:
+            ignores += 1
+            continue
+
+        a_creer.append(Enquete(
+            date_enq=date_enq,
+            id_enqt_id=id_enqt,
+            id_expl_id=id_expl,
+            num_questionnaire=num_quest,
+        ))
+        if num_quest:
+            existants_quest.add(num_quest)
+
+    if a_creer:
+        Enquete.objects.bulk_create(a_creer, batch_size=500)
+
+    return {"crees": len(a_creer), "ignores": ignores}
+# =====================================================================
+# 1. MÉNAGES
+# =====================================================================
+def peupler_menages_depuis_excel(lot_excel):
+    denombrements = list(StagingDenombrementExcel.objects.filter(lot=lot_excel))
+    exploitants = list(StagingExploitantExcel.objects.filter(lot=lot_excel))
+
+    expl_par_menage = {}
+    for ex in exploitants:
+        data = ex.donnees or {}
+        code_men = ex.code_menage or _val(data, "Q.14 Numero du menage", "Code menage", "code_menage")
+        if code_men and code_men not in expl_par_menage:
+            expl_par_menage[code_men] = data
+
+    quartiers = {
+        (q.lib_quar or "").strip().lower(): q.id_quar
+        for q in Quartier.objects.all()
+        if q.lib_quar
+    }
+
+    entries = []
     vus = set()
+    sans_quartier = 0
+    for den in denombrements:
+        d = den.donnees or {}
+        code_men = den.code_menage or _val(d, "Q.15 Numero du menage", "Code menage", "code_menage")
+        if not code_men or code_men in vus:
+            continue
+        vus.add(code_men)
 
-    with transaction.atomic():
-        for row in staging_expl:
-            data = row.donnees or {}
-            code_expl = (
-                row.code_exploitant
-                or _val(data, "Code exploitant", "Q.15 Numero exploitant")
+        lib_quar = _val(d, "Q.13 Quartier/Campement", "Quartier/Campement")
+        id_quar = quartiers.get((lib_quar or "").lower()) if lib_quar else None
+        if not id_quar:
+            sans_quartier += 1
+            continue
+
+        ex = expl_par_menage.get(code_men, {})
+        entries.append({
+            "code_men": code_men,
+            "nom_chef": _val(d, "Q.17 Nom du chef de menage"),
+            "pren_chef": _val(d, "Q.18 Prenom du chef de menage"),
+            "cont_chef": _val(d, "Q.19 Contact du chef de menage"),
+            "nb_enfant": _val(ex, "Q.53 Nb enfants"),
+            "nb_femme": _val(ex, "Q.56 Nb femmes dans le menage"),
+            "id_quar_id": id_quar,
+            "nb_personne_en_charge": _val(ex, "Q.55 Nb personnes a charge"),
+            "nb_personne_menage": _val(ex, "Q.52 Nb personnes du menage"),
+            "nb_enfant_scolarise": _val(ex, "Q.54 Nb enfants scolarises"),
+            "type_batiment": _val(ex, "Q.57 Types de batiment"),
+            "materiaux_principal_murs": _val(ex, "Q.58 Materiau principal des murs"),
+            "materiaux_principal_toit": _val(ex, "Q.59 Materiau principal du toit"),
+            "type_sanitaire": _val(ex, "Q.60 Type de sanitaire"),
+            "source_combustible": _val(ex, "Q.61 Source de combustible"),
+            "source_eclairage": _val(ex, "Q.62 Source d'eclairage"),
+            "source_eau": _val(ex, "Q.63 Source d'eau"),
+            "nb_exploitant": _val(d, "Q.20 Nombre d'exploitants d'anacarde"),
+            "a_exploitant_anarcade": _val(d, "Q.16 Y a-t-il des exploitants d'anacarde dans le menage ?"),
+            "distance_infr_sante": _val(ex, "Q.73 Distance sante (km)"),
+            "distance_etabl_scol": _val(ex, "Q.77 Distances aux etablissements"),
+        })
+
+    CHAMPS = [
+        "nom_chef", "pren_chef", "cont_chef", "nb_enfant", "nb_femme", "id_quar_id",
+        "nb_personne_en_charge", "nb_personne_menage", "nb_enfant_scolarise",
+        "type_batiment", "materiaux_principal_murs", "materiaux_principal_toit",
+        "type_sanitaire", "source_combustible", "source_eclairage", "source_eau",
+        "nb_exploitant", "a_exploitant_anarcade", "distance_infr_sante", "distance_etabl_scol",
+    ]
+
+    existants = {
+        m.code_men: m
+        for m in Menage.objects.filter(code_men__in=[e["code_men"] for e in entries])
+    }
+
+    a_creer, a_maj = [], []
+    for e in entries:
+        if e["code_men"] in existants:
+            obj = existants[e["code_men"]]
+            for c in CHAMPS:
+                setattr(obj, c, e[c])
+            a_maj.append(obj)
+        else:
+            a_creer.append(Menage(code_men=e["code_men"], **{c: e[c] for c in CHAMPS}))
+
+    if a_creer:
+        Menage.objects.bulk_create(a_creer, batch_size=500)
+    if a_maj:
+        Menage.objects.bulk_update(a_maj, CHAMPS, batch_size=500)
+
+    return {
+        "crees": len(a_creer),
+        "mis_a_jour": len(a_maj),
+        "sans_quartier": sans_quartier,
+        "total_uniques": len(vus),
+    }
+
+
+# =====================================================================
+# 8. Georeferencement
+# =====================================================================
+def peupler_georeferencements_depuis_excel(lot_excel: ImportExcelLot) -> dict:
+    """
+    INSERT georeferencement (date_geor, id_parc)
+    depuis staging parcelles + parcelle_correcte.code_parc
+    """
+    lignes = list(StagingParcelleExcel.objects.filter(lot=lot_excel))
+
+    # code_parc → id_parc
+    parcelles = {
+        pc.code_parc: pc.id_parc
+        for pc in ParcelleCorrecte.objects.exclude(code_parc__isnull=True)
+        if pc.code_parc
+    }
+
+    # Éviter les doublons (même parcelle + même date)
+    existants = set(
+        Georeferencement.objects.values_list("id_parc_id", "date_geor")
+    )
+
+    a_creer = []
+    vus = set()  # (id_parc, date_geor) dans ce lot
+    ignores = 0
+
+    for row in lignes:
+        data = row.donnees or {}
+
+        code_parc = _val(
+            data,
+            "Q.120 Numero exploitation (parcelle)",
+            "code_parc",
+            "Code parcelle",
+        )
+        if not code_parc:
+            ignores += 1
+            continue
+
+        id_parc = parcelles.get(code_parc)
+        if not id_parc:
+            ignores += 1
+            continue
+
+        date_brute = _val(data, "Date de cloture du georeferencement")
+        date_geor = _parse_date(date_brute)
+        if not date_geor:
+            ignores += 1
+            continue
+
+        key = (id_parc, date_geor)
+        if key in vus or key in existants:
+            ignores += 1
+            continue
+        vus.add(key)
+
+        a_creer.append(
+            Georeferencement(
+                date_geor=date_geor,
+                id_parc_id=id_parc,
             )
-            code_enqt = _val(data, "Q.3 Code de l'enqueteur", "code_enqt")
-            if not code_expl or not code_enqt:
-                ignores += 1
-                continue
+        )
 
-            expl = exploitants.get(code_expl)
-            enqt = enqueteurs.get(code_enqt.strip())
-            if not expl or not enqt:
-                ignores += 1
-                continue
+    if a_creer:
+        Georeferencement.objects.bulk_create(a_creer, batch_size=500)
 
-            # Questionnaire via ménage / dénombrement si possible
-            code_men = (
-                row.code_menage
-                or _val(data, "Q.14 Numero du menage", "Code menage")
-            )
-            num_quest = None
-            date_enq = None
-            if code_men:
-                den = (
-                    Denombrement.objects
-                    .filter(code_men=code_men)
-                    .order_by("-id_denomb")
-                    .first()
-                )
-                if den:
-                    num_quest = den.num_questionnaire
-                    date_enq = _parse_date(den.date_enqt)
+    return {
+        "crees": len(a_creer),
+        "ignores": ignores,
+    }
 
-            key = (expl.id_expl, enqt.id_enqt, num_quest or "")
-            if key in vus:
-                ignores += 1
-                continue
-            vus.add(key)
-
-            # Évite les doublons num_questionnaire unique
-            if num_quest and Enquete.objects.filter(num_questionnaire=num_quest).exists():
-                ignores += 1
-                continue
-
-            Enquete.objects.create(
-                date_enq=date_enq,
-                id_enqt=enqt,
-                id_expl=expl,
-                num_questionnaire=num_quest,
-            )
-            crees += 1
-
-    return {"crees": crees, "ignores": ignores}
-
-
+# =====================================================================
+# PUBLICATION ORCHESTRÉE
+# =====================================================================
 @api_view(["POST"])
 def synchroniser_publier(request):
-    """
-    Publie une synchronisation SIG + Excel dans les tables métier.
-    Ordre : ménages → exploitants → parcelles_correctes.
-    """
     id_lot_sig = request.data.get("id_lot_sig")
     id_lot_excel = request.data.get("id_lot_excel")
 
     if not id_lot_sig or not id_lot_excel:
-        return Response(
-            {"detail": "id_lot_sig et id_lot_excel sont obligatoires."},
-            status=400,
-        )
+        return Response({"detail": "id_lot_sig et id_lot_excel sont obligatoires."}, status=400)
 
     try:
         lot_sig = ImportLot.objects.get(pk=id_lot_sig)
@@ -5489,124 +5799,67 @@ def synchroniser_publier(request):
     except (ImportLot.DoesNotExist, ImportExcelLot.DoesNotExist):
         return Response({"detail": "Lot SIG ou Excel introuvable."}, status=404)
 
-    if lot_excel.statut not in ("synchronise",):
-        return Response(
-            {"detail": "Le lot Excel doit être synchronisé avant publication."},
-            status=409,
-        )
-
-    if lot_excel.statut == "publie":
-        return Response(
-            {"detail": "Ce lot Excel a déjà été publié."},
-            status=409,
-        )
+    if lot_excel.statut != "synchronise":
+        return Response({"detail": "Le lot Excel doit être synchronisé avant publication."}, status=409)
 
     try:
         with transaction.atomic():
-            # 1. Ménages
+
+        # --- Référentiels (append-only) ---
+            bilan_zones = peupler_zones_denombrement_depuis_excel(lot_excel)
+            bilan_locs = peupler_localites_depuis_excel(lot_excel)
+            bilan_niv = peupler_niveaux_instruction_depuis_excel(lot_excel)
+            bilan_modes = peupler_modes_faire_valoir_depuis_excel(lot_excel)
+            bilan_quar = peupler_quartiers_depuis_excel(lot_excel)
+
+        #---------------- Metiers
             bilan_men = peupler_menages_depuis_excel(lot_excel)
-            journaliser(
-                request,
-                action="Enregistrement menages",
-                cible=f"Excel#{lot_excel.id}",
-                detail=(
-                    f"{bilan_men.get('crees', 0)} créés, "
-                    f"{bilan_men.get('mis_a_jour', 0)} mis à jour, "
-                    f"{bilan_men.get('sans_quartier', 0)} sans quartier"
-                ),
-            )
-            #2- Denombrement
             bilan_den = peupler_denombrements_depuis_excel(lot_excel)
-            journaliser(request, "Enregistrement denombrements", f"Excel#{lot_excel.id}",
-                    f"{bilan_den}")
-
-            # 3. Exploitants
             bilan_expl = peupler_exploitants_depuis_excel(lot_excel)
-            journaliser(
-                request,
-                action="Enregistrement exploitants",
-                cible=f"Excel#{lot_excel.id}",
-                detail=(
-                    f"{bilan_expl.get('crees', 0)} créés, "
-                    f"{bilan_expl.get('mis_a_jour', 0)} mis à jour, "
-                    f"{bilan_expl.get('sans_menage', 0)} sans ménage"
-                ),
-            )
-
-            #4. Pieces Justificatif
             bilan_pieces = peupler_pieces_justificatives_depuis_excel(lot_excel)
-            journaliser(request, "Enregistrement pieces justificatives", f"Excel#{lot_excel.id}",
-                    f"{bilan_pieces}")
-
-            # 5. Parcelles (matches uniquement)
             bilan_parc = peupler_parcelles_depuis_matches(lot_sig, lot_excel)
-            journaliser(
-                request,
-                action="Enregistrement parcelles",
-                cible=f"SIG#{lot_sig.id}+Excel#{lot_excel.id}",
-                detail=(
-                    f"{bilan_parc.get('crees', 0)} créées, "
-                    f"{bilan_parc.get('mis_a_jour', 0)} mises à jour, "
-                    f"{bilan_parc.get('sans_exploitant', 0)} sans exploitant, "
-                    f"{bilan_parc.get('erreurs_geometrie', 0)} erreurs géométrie"
-                ),
-            )
-
-            #6. Parcelle infos
+            bilan_geor = peupler_georeferencements_depuis_excel(lot_excel)
             bilan_info = peupler_parcelles_info_depuis_correctes(lot_sig, lot_excel)
-            journaliser(request, "Enregistrement parcelle_info", f"Excel#{lot_excel.id}",
-                    f"{bilan_info}")
-
-            #7. Enquetes
             bilan_enq = peupler_enquetes_depuis_excel(lot_excel)
-            journaliser(request, "Enregistrement enquetes", f"Excel#{lot_excel.id}",
-                    f"{bilan_enq}")
 
-            
-            # Statut final du lot Excel
+            now = timezone.now()
             lot_excel.statut = "publie"
-            lot_excel.publie_le = timezone.now()
+            lot_excel.publie_le = now
             lot_excel.save(update_fields=["statut", "publie_le"])
 
-        journaliser(
+            lot_sig.statut = "publie"
+            lot_sig.publie_le = now
+            lot_sig.save(update_fields=["statut", "publie_le"])
+
+            journaliser(
                 request,
-                "publication apres synchronisation",
-                f"SIG#{lot_sig.id}+Excel#{lot_excel.id}",
-                (
-                    f"men={bilan_men}, den={bilan_den}, expl={bilan_expl}, "
-                    f"pieces={bilan_pieces}, parc={bilan_parc}, info={bilan_info}, enq={bilan_enq}"
+                action="publication apres synchronisation",
+                cible=f"SIG#{lot_sig.id}+Excel#{lot_excel.id}",
+                detail=(
+                    f"men={bilan_men}; den={bilan_den}; expl={bilan_expl}; "
+                    f"pieces={bilan_pieces}; parc={bilan_parc}; "
+                    f"info={bilan_info}; enq={bilan_enq}"
                 ),
             )
 
-        #Mise à jour du lot Excel
-        lot_excel.statut = "publie"
-        lot_excel.publie_le = timezone.now()
-        lot_excel.save(update_fields=["statut", "publie_le"])
-
-        #Mise à jour du lot SIG
-        lot_sig.statut = "publie"
-        lot_sig.publie_le = timezone.now()
-        lot_sig.save(update_fields=["statut", "publie_le"])
         return Response({
             "ok": True,
             "message": "Insertion réussie.",
+            "referentiels": {
+                "zones_denombrement": bilan_zones,
+                "localites": bilan_locs,
+                "niveaux_instruction": bilan_niv,
+                "modes_faire_valoir": bilan_modes,
+                "quartiers": bilan_quar,
+                },
             "menages": bilan_men,
+            "denombrements": bilan_den,
             "exploitants": bilan_expl,
-            "denombrements":bilan_den,
-            "pieces_justificatifs":bilan_pieces,
+            "pieces_justificatifs": bilan_pieces,
             "parcelles": bilan_parc,
-            "parcelles_info":bilan_info,
-            "enquetes":bilan_enq,
-            "lot_sig":{
-                "id":lot_sig.id,
-                "status":lot_sig.statut,
-                "publie_le":lot_sig.publie_le.isoformat() if lot_sig.publie_le else None
-            },
-            "lot_excel": {
-                "id": lot_excel.id,
-                "statut": lot_excel.statut,
-                "publie_le": lot_excel.publie_le.isoformat() if lot_excel.publie_le else None,
-            },
+            "georeferencements": bilan_geor,
+            "parcelles_info": bilan_info,
+            "enquetes": bilan_enq,
         })
 
     except Exception as e:
@@ -5614,13 +5867,634 @@ def synchroniser_publier(request):
             request,
             action="publication_synchronisation_echec",
             cible=f"SIG#{id_lot_sig}+Excel#{id_lot_excel}",
-           detail=str(e)[:500],
+            detail=str(e)[:500],
         )
         return Response(
-            {
-                "ok": False,
-                "detail": f"Échec de la publication : {str(e)[:300]}",
-               "erreur": str(e)[:500],
-            },
+            {"ok": False, "detail": f"Échec de la publication : {str(e)[:300]}", "erreur": str(e)[:500]},
             status=500,
         )
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".JPG", ".JPEG", ".PNG"}
+
+PREFIXES = ("photo_", "photo-", "img_", "img-", "id_", "id-")
+PREFIXES = (
+    "photo_", "photo-", "img_", "img-", "id_", "id-",
+    "piece_", "piece-", "cni_", "cni-", "justif_", "justif-", "scan_", "scan-",
+)
+
+
+def _normaliser_code_et_index(filename: str, parent_dir: str | None = None):
+    """
+    Retourne (code_expl|None, index:int).
+    """
+    name = Path(filename).name
+    stem = Path(name).stem.strip()
+    if not stem and parent_dir:
+        stem = parent_dir
+    if not stem:
+        return None, 1
+
+    low = stem.lower()
+    for p in PREFIXES:
+        if low.startswith(p):
+            stem = stem[len(p):]
+            low = stem.lower()
+            break
+    stem = stem.strip().replace(" ", "")
+
+    idx = 1
+    m_idx = re.search(r"(?:_|\-|\()(\d+)\)?\s*$", stem)
+    if m_idx:
+        idx = int(m_idx.group(1))
+        stem = stem[: m_idx.start()].rstrip("_- ")
+
+    # dossier ZIP = code possible
+    if parent_dir and re.match(r"^\d+$", stem):
+        code = parent_dir.strip().upper().replace(" ", "")
+        try:
+            idx = int(stem)
+        except ValueError:
+            pass
+        return (code or None), idx
+
+    m = re.match(r"^([A-Za-z0-9\-_]+)", stem)
+    code = (m.group(1) if m else stem).strip().upper()
+    return (code or None), max(1, idx)
+
+
+def _lister_images(uploaded_file):
+    name = uploaded_file.name or ""
+    ext = Path(name).suffix.lower()
+    out = []
+
+    if ext == ".zip":
+        with zipfile.ZipFile(uploaded_file, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                p = Path(info.filename)
+                if p.suffix.lower() not in IMAGE_EXTS:
+                    continue
+                if p.name.startswith("._") or "__MACOSX" in p.parts:
+                    continue
+                parent = p.parent.name if p.parent and p.parent.name not in (".", "") else None
+                code, idx = _normaliser_code_et_index(p.name, parent)
+                out.append({
+                    "nom_fichier": p.name,
+                    "code_candidat": code,
+                    "index": idx,
+                    "content": zf.read(info),
+                })
+    elif ext in IMAGE_EXTS:
+        code, idx = _normaliser_code_et_index(name, None)
+        out.append({
+            "nom_fichier": Path(name).name,
+            "code_candidat": code,
+            "index": idx,
+            "content": uploaded_file.read(),
+        })
+    else:
+        raise ValueError("Format non supporté. Image (jpg/png) ou fichier ZIP.")
+
+    return out
+
+
+def _tmp_root(token: str) -> Path:
+    return Path(tempfile.gettempdir()) / "geoportail_pieces" / token
+
+
+@api_view(["POST"])
+@permission_classes([droit_ecriture("importer")])
+def pieces_analyser(request):
+    f = request.FILES.get("fichier")
+    if not f:
+        return Response({"detail": "Aucun fichier envoyé."}, status=400)
+
+    try:
+        images = _lister_images(f)
+    except ValueError as e:
+        return Response({"detail": str(e)}, status=400)
+    except zipfile.BadZipFile:
+        return Response({"detail": "Fichier ZIP illisible."}, status=400)
+
+    if not images:
+        return Response({"detail": "Aucune image trouvée."}, status=400)
+
+    codes = {im["code_candidat"] for im in images if im["code_candidat"]}
+    exploitants = {}
+    if codes:
+        q = Q()
+        for c in codes:
+            q |= Q(code_expl__iexact=c)
+        for e in Exploitant.objects.filter(q):
+            exploitants[(e.code_expl or "").strip().upper()] = e
+
+    pieces_by_code = {}
+    if codes:
+        for p in PieceJustificatif.objects.filter(code_expl__in=list(codes)):
+            pieces_by_code[(p.code_expl or "").strip().upper()] = p
+
+    # Regrouper par code
+    by_code = {}
+    non_matches = []
+    ignores = []
+
+    for im in images:
+        code = im["code_candidat"]
+        if not code:
+            non_matches.append({
+                "nom_fichier": im["nom_fichier"],
+                "code_candidat": None,
+                "raison": "Code non déductible",
+            })
+            continue
+        expl = exploitants.get(code)
+        if not expl:
+            non_matches.append({
+                "nom_fichier": im["nom_fichier"],
+                "code_candidat": code,
+                "raison": "Aucun exploitant avec ce code en base",
+            })
+            continue
+        by_code.setdefault(code, []).append(im)
+
+    if not by_code:
+        return Response({
+            "detail": (
+                "Aucun exploitant correspondant en base pour les fichiers sélectionnés. "
+                "Vérifiez les noms de fichiers ou publiez d’abord les données Excel."
+            ),
+            "token": None,
+            "groupes": [],
+            "non_matches": non_matches,
+            "ignores": ignores,
+            "total_exploitants": 0,
+            "total_fichiers": 0,
+        })
+
+    token = f"j{request.user.id}_{int(timezone.now().timestamp() * 1000)}"
+    tmp_dir = _tmp_root(token)
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    groupes = []
+    manifest = []
+    total_fichiers = 0
+
+    for code, files in by_code.items():
+        expl = exploitants[code]
+        piece = pieces_by_code.get(code)
+        # dédoublonner par index (dernier gagne)
+        by_idx = {}
+        for im in files:
+            by_idx[im["index"]] = im
+        ordered = [by_idx[k] for k in sorted(by_idx.keys())]
+
+        fichiers_meta = []
+        for order, im in enumerate(ordered, start=1):
+            ext = Path(im["nom_fichier"]).suffix.lower() or ".jpg"
+            if ext not in IMAGE_EXTS:
+                ext = ".jpg"
+            rel_tmp = f"{code}_{order}{ext}"
+            path = tmp_dir / rel_tmp
+            path.write_bytes(im["content"])
+            total_fichiers += 1
+            mime = "image/png" if ext == ".png" else "image/jpeg"
+            fichiers_meta.append({
+                "order": order,
+                "nom_fichier": im["nom_fichier"],
+                "tmp_name": rel_tmp,
+                "mime": mime,
+                "content_b64": base64.b64encode(im["content"]).decode("ascii")
+                if order <= 3 else None,  # aperçu limité
+            })
+            manifest.append({
+                "code_expl": code,
+                "id_expl": expl.id_expl,
+                "order": order,
+                "tmp_path": str(path),
+                "ext": ext,
+            })
+
+        deja = bool(piece and piece.chemin_photo and str(piece.chemin_photo).strip())
+        groupes.append({
+            "code_expl": expl.code_expl,
+            "id_expl": expl.id_expl,
+            "nom": expl.nom_expl or "",
+            "prenom": expl.pren_expl or "",
+            "type_piece": piece.type_piece if piece else None,
+            "numero_piece": piece.numero_piece if piece else None,
+            "nb_pieces_attendu": piece.nb_pieces if piece else None,
+            "nb_fichiers_recus": len(fichiers_meta),
+            "chemin_photo_existant": deja,
+            "fichiers": fichiers_meta,
+        })
+
+    (tmp_dir / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+    )
+
+    journaliser(
+        request,
+        action="pieces_analyse",
+        cible=token,
+        detail=f"{len(groupes)} exploitant(s), {total_fichiers} fichier(s), {len(non_matches)} non matché(s)",
+    )
+
+    return Response({
+        "token": token,
+        "groupes": groupes,
+        "non_matches": non_matches,
+        "ignores": ignores,
+        "total_exploitants": len(groupes),
+        "total_fichiers": total_fichiers,
+    })
+
+
+@api_view(["POST"])
+@permission_classes([droit_ecriture("importer")])
+def pieces_enregistrer(request):
+    token = request.data.get("token")
+    remplacer = bool(request.data.get("remplacer", False))
+
+    if not token or not re.match(r"^j\d+_\d+$", str(token)):
+        return Response({"detail": "Token invalide."}, status=400)
+
+    tmp_dir = _tmp_root(str(token))
+    manifest_path = tmp_dir / "manifest.json"
+    if not manifest_path.exists():
+        return Response({"detail": "Session expirée. Réanalysez le fichier."}, status=400)
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    rel_root = getattr(settings, "PIECES_DIR", "pieces")
+
+    # Regrouper par code_expl
+    by_code = {}
+    for m in manifest:
+        by_code.setdefault(m["code_expl"], []).append(m)
+
+    crees = ignores = erreurs = 0
+    details_err = []
+
+    for code, items in by_code.items():
+        try:
+            items = sorted(items, key=lambda x: x["order"])
+            expl = Exploitant.objects.filter(pk=items[0]["id_expl"]).first()
+            if not expl:
+                ignores += 1
+                continue
+
+            piece = PieceJustificatif.objects.filter(code_expl__iexact=code).first()
+            if piece and piece.chemin_photo and str(piece.chemin_photo).strip() and not remplacer:
+                ignores += 1
+                continue
+
+            chemins = []
+            dest_dir = Path(settings.MEDIA_ROOT) / rel_root / code
+            dest_dir.mkdir(parents=True, exist_ok=True)
+
+            for it in items:
+                src = Path(it["tmp_path"])
+                if not src.exists():
+                    continue
+                ext = it.get("ext") or ".jpg"
+                rel = f"{rel_root}/{code}/{it['order']}{ext}".replace("\\", "/")
+                abs_path = Path(settings.MEDIA_ROOT) / rel
+                abs_path.write_bytes(src.read_bytes())
+                chemins.append(rel)
+
+            if not chemins:
+                erreurs += 1
+                details_err.append(code)
+                continue
+
+            chemin_photo = ";".join(chemins)
+            nb = len(chemins)
+
+            if piece:
+                piece.chemin_photo = chemin_photo
+                piece.date_enregistrement = timezone.now()
+                # nb_pieces : on garde Q.49 s'il existe, sinon nb réel
+                if piece.nb_pieces is None:
+                    piece.nb_pieces = nb
+                piece.id_expl = expl
+                piece.code_expl = expl.code_expl
+                piece.save()
+            else:
+                PieceJustificatif.objects.create(
+                    id_expl=expl,
+                    code_expl=expl.code_expl,
+                    chemin_photo=chemin_photo,
+                    nb_pieces=nb,
+                    date_enregistrement=timezone.now(),
+                )
+            crees += 1
+        except Exception as e:
+            erreurs += 1
+            details_err.append(f"{code}: {e}")
+
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    journaliser(
+        request,
+        action="pieces_enregistrement",
+        cible=str(token),
+        detail=f"{crees} exploitant(s), {ignores} ignoré(s), {erreurs} erreur(s)",
+    )
+
+    return Response({
+        "ok": True,
+        "message": "Import des pièces terminé.",
+        "enregistres": crees,
+        "ignores": ignores,
+        "erreurs": erreurs,
+        "details_erreurs": details_err[:20],
+    })
+
+
+def normaliser_code_depuis_nom(filename: str) -> str | None:
+    """Déduit un code_expl candidat depuis le nom de fichier."""
+    base = Path(filename).name
+    stem = Path(base).stem.strip()
+    if not stem:
+        return None
+    low = stem.lower()
+    for p in PREFIXES:
+        if low.startswith(p):
+            stem = stem[len(p):]
+            break
+    stem = stem.strip().replace(" ", "")
+    # garde la partie utile type code
+    m = re.match(r"^([A-Za-z0-9\-_]+)", stem)
+    code = (m.group(1) if m else stem).strip()
+    return code.upper() if code else None
+
+
+def lister_images_depuis_upload(uploaded_file):
+    """
+    Retourne une liste de dicts :
+    { "nom_fichier", "code_candidat", "content" (bytes) }
+    """
+    name = uploaded_file.name or ""
+    ext = Path(name).suffix.lower()
+    result = []
+
+    if ext == ".zip":
+        with zipfile.ZipFile(uploaded_file, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                p = Path(info.filename)
+                if p.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
+                    continue
+                # ignore métadonnées macOS
+                if p.name.startswith("._") or "__MACOSX" in p.parts:
+                    continue
+                data = zf.read(info)
+                result.append({
+                    "nom_fichier": p.name,
+                    "code_candidat": normaliser_code_depuis_nom(p.name),
+                    "content": data,
+                })
+    elif ext in {".jpg", ".jpeg", ".png"}:
+        content = uploaded_file.read()
+        result.append({
+            "nom_fichier": Path(name).name,
+            "code_candidat": normaliser_code_depuis_nom(name),
+            "content": content,
+        })
+    else:
+        raise ValueError("Format non supporté. Utilisez une image (jpg/png) ou un fichier ZIP.")
+
+    return result
+
+
+@api_view(["POST"])
+@permission_classes([droit_ecriture("importer")])  # ou un droit dédié
+def photos_analyser(request):
+    f = request.FILES.get("fichier")
+    if not f:
+        return Response({"detail": "Aucun fichier envoyé."}, status=400)
+
+    try:
+        images = lister_images_depuis_upload(f)
+    except ValueError as e:
+        return Response({"detail": str(e)}, status=400)
+    except zipfile.BadZipFile:
+        return Response({"detail": "Fichier ZIP illisible."}, status=400)
+
+    if not images:
+        return Response({"detail": "Aucune image trouvée dans le fichier."}, status=400)
+
+    codes = {im["code_candidat"] for im in images if im["code_candidat"]}
+    exploitants = {
+        (e.code_expl or "").strip().upper(): e
+        for e in Exploitant.objects.filter(code_expl__in=codes)
+    }
+    # aussi charger par code exact si casse différente en base
+    if not exploitants and codes:
+        from django.db.models import Q
+        q = Q()
+        for c in codes:
+            q |= Q(code_expl__iexact=c)
+        for e in Exploitant.objects.filter(q):
+            exploitants[(e.code_expl or "").strip().upper()] = e
+
+    matches = []
+    non_matches = []
+    ignores = []
+    vus_codes = set()
+
+    # stock temporaire pour prévisualisation (session / cache simple par token)
+    # Ici : on renvoie les métadonnées ; le contenu sera renvoyé en base64 pour les 5 premières
+    import base64
+
+    for im in images:
+        code = im["code_candidat"]
+        if not code:
+            non_matches.append({
+                "nom_fichier": im["nom_fichier"],
+                "code_candidat": None,
+                "raison": "Code non déductible du nom de fichier",
+            })
+            continue
+
+        if code in vus_codes:
+            ignores.append({
+                "nom_fichier": im["nom_fichier"],
+                "code_candidat": code,
+                "raison": "Doublon dans le lot (même code)",
+            })
+            continue
+        vus_codes.add(code)
+
+        expl = exploitants.get(code)
+        if not expl:
+            non_matches.append({
+                "nom_fichier": im["nom_fichier"],
+                "code_candidat": code,
+                "raison": "Aucun exploitant avec ce code en base",
+            })
+            continue
+
+        deja = bool(expl.lien_photo and str(expl.lien_photo).strip())
+        item = {
+            "nom_fichier": im["nom_fichier"],
+            "code_expl": expl.code_expl,
+            "id_expl": expl.id_expl,
+            "nom": expl.nom_expl,
+            "prenom": expl.pren_expl,
+            "lien_photo_existant": deja,
+            "content_b64": None,
+        }
+        matches.append((item, im["content"]))
+
+    if not matches and not non_matches:
+        return Response({
+            "detail": "Aucune image exploitable.",
+        }, status=400)
+
+    if not matches:
+        return Response({
+            "detail": (
+                "Aucun exploitant correspondant en base pour les fichiers sélectionnés. "
+                "Vérifiez les noms de fichiers (code exploitant) ou publiez d’abord les données Excel."
+            ),
+            "matches": [],
+            "non_matches": non_matches,
+            "ignores": ignores,
+        }, status=200)
+
+    # Prévisualisation : 5 premières en base64
+    preview = []
+    matches_out = []
+    for i, (item, content) in enumerate(matches):
+        out = {k: v for k, v in item.items() if k != "content_b64"}
+        if i < 5:
+            out["content_b64"] = base64.b64encode(content).decode("ascii")
+            out["mime"] = "image/jpeg" if item["nom_fichier"].lower().endswith((".jpg", ".jpeg")) else "image/png"
+            preview.append(out)
+        matches_out.append(out)
+
+    # Stocker le binaire en cache serveur pour l'étape enregistrer
+    # Clé simple : token + fichiers sur disque temp
+    token = f"photos_{request.user.id}_{timezone.now().timestamp()}"
+    tmp_dir = Path(tempfile.gettempdir()) / "geoportail_photos" / token
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    manifest = []
+    for item, content in matches:
+        safe = f"{item['code_expl']}{Path(item['nom_fichier']).suffix.lower() or '.jpg'}"
+        path = tmp_dir / safe
+        path.write_bytes(content)
+        manifest.append({
+            "id_expl": item["id_expl"],
+            "code_expl": item["code_expl"],
+            "nom_fichier": item["nom_fichier"],
+            "tmp_path": str(path),
+            "lien_photo_existant": item["lien_photo_existant"],
+        })
+    (tmp_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    journaliser(
+        request,
+        action="photos_analyse",
+        cible=token,
+        detail=f"{len(matches_out)} match(s), {len(non_matches)} non matché(s), {len(ignores)} ignoré(s)",
+    )
+
+    return Response({
+        "token": token,
+        "matches": matches_out,
+        "preview": preview,
+        "non_matches": non_matches,
+        "ignores": ignores,
+        "total_matches": len(matches_out),
+    })
+
+@api_view(["POST"])
+@permission_classes([droit_ecriture("importer")])
+def photos_enregistrer(request):
+    token = request.data.get("token")
+    remplacer = bool(request.data.get("remplacer", False))
+    # optionnel : liste d'id_expl à enregistrer (sous-ensemble)
+    ids_filtre = request.data.get("id_expls")  # null = tous les matchs du token
+
+    if not token or ".." in str(token) or "/" in str(token):
+        return Response({"detail": "Token invalide."}, status=400)
+
+    tmp_dir = Path(tempfile.gettempdir()) / "geoportail_photos" / token
+    manifest_path = tmp_dir / "manifest.json"
+    if not manifest_path.exists():
+        return Response({"detail": "Session d’import expirée. Réanalysez le fichier."}, status=400)
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if ids_filtre is not None:
+        ids_set = set(ids_filtre)
+        manifest = [m for m in manifest if m["id_expl"] in ids_set]
+
+    dest_dir = Path(settings.MEDIA_ROOT) / getattr(settings, "PHOTOS_EXPLOITANTS_DIR", "photos/exploitants")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    crees, ignores, erreurs = 0, 0, 0
+    details_err = []
+
+    for m in manifest:
+        try:
+            expl = Exploitant.objects.filter(pk=m["id_expl"]).first()
+            if not expl:
+                ignores += 1
+                continue
+            if expl.lien_photo and str(expl.lien_photo).strip() and not remplacer:
+                ignores += 1
+                continue
+
+            src = Path(m["tmp_path"])
+            if not src.exists():
+                erreurs += 1
+                details_err.append(m["code_expl"])
+                continue
+
+            ext = src.suffix.lower() or ".jpg"
+            rel = f"{getattr(settings, 'PHOTOS_EXPLOITANTS_DIR', 'photos/exploitants')}/{m['code_expl']}{ext}"
+            abs_path = Path(settings.MEDIA_ROOT) / rel
+            abs_path.parent.mkdir(parents=True, exist_ok=True)
+            abs_path.write_bytes(src.read_bytes())
+
+            expl.lien_photo = rel.replace("\\", "/")
+            expl.save(update_fields=["lien_photo"])
+            crees += 1
+        except Exception as e:
+            erreurs += 1
+            details_err.append(f"{m.get('code_expl')}: {e}")
+
+    # Nettoyage temp
+    try:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    except Exception:
+        pass
+
+    journaliser(
+        request,
+        action="photos_enregistrement",
+        cible=token,
+        detail=f"{crees} enregistrée(s), {ignores} ignorée(s), {erreurs} erreur(s)",
+    )
+
+    return Response({
+        "ok": True,
+        "message": "Import photos terminé.",
+        "enregistres": crees,
+        "ignores": ignores,
+        "erreurs": erreurs,
+        "details_erreurs": details_err[:20],
+    })
+
+def _chemins_photos(valeur):
+    """'a.jpg;b.jpg' ou 'a.jpg,b.jpg' → ['a.jpg', 'b.jpg']."""
+    return [c.strip() for c in re.split(r"[;,]", valeur or "") if c.strip()]
+
+@api_view(['GET'])
+def parcelles_count(request):
+        count = ParcelleCorrecte.objects.count()
+        return Response({"total": count})
